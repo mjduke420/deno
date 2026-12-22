@@ -28,6 +28,13 @@ up with the mouse.
 .venv\Scripts\python.exe main.py photo.CR3  # opens one file straight into Develop
 ```
 
+On Linux, set up once with the steps at the top of `requirements-linux.txt`, then:
+
+```bash
+.venv/bin/python main.py
+.venv/bin/python main.py photo.CR3
+```
+
 ## Modules
 
 Switch modules with the tabs at the top right, or with the keyboard:
@@ -81,7 +88,7 @@ library, or quitting all flush your edits to the catalog first.
 ## Where your data lives
 
 ```
-%LOCALAPPDATA%\RawDenoise\
+%LOCALAPPDATA%\RawDenoise\   (Linux: ~/RawDenoise/)
   catalog.db     <- folders, photos, ratings, flags, labels, per-photo edits, presets
   thumbs\        <- cached grid thumbnails (safe to delete; they regenerate)
   denoise\       <- AI denoise results, up to 20 GB (safe to delete; re-run to rebuild)
