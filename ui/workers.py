@@ -8,6 +8,7 @@ from PySide6.QtCore import QThread, Signal
 
 from core.catalog import Catalog
 from core.denoise import NafnetDenoiser
+from core.denoise_cache import DenoiseCache
 from core.exporter import export_photos
 from core.pipeline import Pipeline
 from core.scanner import scan_folder
@@ -71,8 +72,11 @@ class BatchExportWorker(QThread):
     finished_ok = Signal(int, int)  # exported, failed
     failed = Signal(str)
 
-    def __init__(self, photos: list, output_dir: str, quality: int, parent=None):
+    def __init__(
+        self, photos: list, output_dir: str, quality: int, parent=None, denoise_cache: DenoiseCache | None = None
+    ):
         super().__init__(parent)
+        self._denoise_cache = denoise_cache
         self._photos = photos
         self._output_dir = output_dir
         self._quality = quality
@@ -82,6 +86,14 @@ class BatchExportWorker(QThread):
         self._cancelled.set()
 
     def run(self) -> None:
+        denoiser: NafnetDenoiser | None = None
+
+        def get_denoiser() -> NafnetDenoiser:
+            nonlocal denoiser
+            if denoiser is None:
+                denoiser = NafnetDenoiser()
+            return denoiser
+
         try:
             result = export_photos(
                 self._photos,
@@ -89,6 +101,8 @@ class BatchExportWorker(QThread):
                 self._quality,
                 progress_cb=lambda done, total: self.progress.emit(done, total),
                 should_cancel=self._cancelled.is_set,
+                denoise_cache=self._denoise_cache,
+                get_denoiser=get_denoiser,
             )
         except Exception as exc:
             self.failed.emit(str(exc))

@@ -1,6 +1,10 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
+from core.denoise_cache import DenoiseCache
+from core.edit_state import EditState
 from core.pipeline import Pipeline
 from core.raw_loader import RawImage
 
@@ -207,3 +211,52 @@ def test_stale_denoise_result_is_discarded_if_a_new_file_loads_mid_run():
     pipeline.run_denoise(_SlowDenoiserThatSwitchesFiles())
 
     assert not pipeline.has_denoised_base
+
+
+# ---------- denoise persistence ----------
+
+
+def _photo_on_disk(tmp_path):
+    from PIL import Image
+
+    path = tmp_path / "IMG.png"
+    Image.fromarray(np.random.default_rng(1).integers(40, 200, (24, 32, 3), dtype=np.uint8)).save(path)
+    return str(path)
+
+
+def test_denoise_result_is_restored_when_the_photo_is_reopened(tmp_path):
+    path = _photo_on_disk(tmp_path)
+    first = Pipeline(denoise_cache=DenoiseCache(tmp_path / "cache"))
+    first.load(path)
+    first.run_denoise(_FakeDenoiser())
+    first.denoise_enabled = True
+
+    second = Pipeline(denoise_cache=DenoiseCache(tmp_path / "cache"))
+    second.load(path)
+    second.apply_edit_state(first.edit_state())
+
+    assert second.has_denoised_base
+    np.testing.assert_array_equal(second.render(), first.render())
+
+
+def test_denoise_result_is_not_loaded_for_photos_that_do_not_use_it(tmp_path):
+    path = _photo_on_disk(tmp_path)
+    pipeline = Pipeline(denoise_cache=DenoiseCache(tmp_path / "cache"))
+    pipeline.load(path)
+    pipeline.run_denoise(_FakeDenoiser())
+
+    pipeline.load(path)
+    pipeline.apply_edit_state(EditState())
+    assert not pipeline.has_denoised_base
+
+    assert pipeline.restore_denoise()  # ...but ticking the box finds it
+    assert pipeline.has_denoised_base
+
+
+def test_raw_photos_get_the_base_curve():
+    plain = _make_raw_image()
+    pipeline = Pipeline()
+    pipeline._raw = plain
+    without = pipeline.render()
+    pipeline._raw = replace(plain, scene_linear=True)
+    assert not np.allclose(pipeline.render(), without)

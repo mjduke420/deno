@@ -58,3 +58,15 @@ def test_chromatic_aberration_removal_shifts_only_red_and_blue_channels():
     np.testing.assert_array_equal(result[..., 1], img[..., 1])
     assert not np.array_equal(result[..., 0], img[..., 0])
     assert not np.array_equal(result[..., 2], img[..., 2])
+
+
+def test_chromatic_aberration_shift_scales_with_a_downscaled_preview():
+    """The shift is in full-resolution pixels, so a half-size proxy needs half of it."""
+    ramp = np.tile(np.linspace(0.0, 1.0, 200, dtype=np.float32), (100, 1))
+    image = np.repeat(ramp[..., None], 3, axis=-1)
+    settings = LensSettings(remove_chromatic_aberration=True)
+
+    full = apply_lens_correction(image, settings)[50, 180, 0] - image[50, 180, 0]
+    half = apply_lens_correction(image, settings, pixel_scale=0.5)[50, 180, 0] - image[50, 180, 0]
+
+    assert half == pytest.approx(full / 2, rel=0.05)

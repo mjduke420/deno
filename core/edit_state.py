@@ -11,7 +11,7 @@ import json
 from dataclasses import asdict, dataclass, field, replace
 
 from core.lens_correction import LensSettings
-from core.tone_pipeline import ToneSettings
+from core.tone_pipeline import ENGINE_LEGACY, ToneSettings
 
 DEFAULT_DENOISE_AMOUNT = 0.75
 
@@ -48,12 +48,20 @@ class EditState:
             return cls()
 
         amount = data.get("denoise_amount", DEFAULT_DENOISE_AMOUNT)
-        return cls(
+        state = cls(
             tone=_build(ToneSettings, data.get("tone")),
             lens=_build(LensSettings, data.get("lens")),
             denoise_enabled=bool(data.get("denoise_enabled", False)),
             denoise_amount=_clamp_unit(amount),
         )
+        tone_data = data.get("tone")
+        has_engine = isinstance(tone_data, dict) and "engine" in tone_data
+        edited = state.tone != ToneSettings() or state.lens != LensSettings() or state.denoise_enabled
+        if edited and not has_engine:
+            # Saved before engines were versioned: keep the look the user left it with.
+            # Untouched photos have no look to protect and get the current engine.
+            state = replace(state, tone=replace(state.tone, engine=ENGINE_LEGACY))
+        return state
 
     def without_denoise(self) -> "EditState":
         """The same look, minus denoise.
@@ -64,9 +72,10 @@ class EditState:
         return replace(self, denoise_enabled=False, denoise_amount=DEFAULT_DENOISE_AMOUNT)
 
     def merged_with(self, other: "EditState") -> "EditState":
-        """This state's tone and lens, keeping `other`'s denoise settings."""
+        """This state's tone and lens, keeping `other`'s denoise settings and engine."""
         return replace(
             self,
+            tone=replace(self.tone, engine=other.tone.engine),
             denoise_enabled=other.denoise_enabled,
             denoise_amount=other.denoise_amount,
         )
@@ -99,6 +108,8 @@ def _build(settings_cls, values):
         value = values[key]
         if expected_type is bool:
             usable[key] = bool(value)
+        elif expected_type is int and isinstance(value, int) and not isinstance(value, bool):
+            usable[key] = value
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             usable[key] = float(value)
     return replace(settings, **usable)

@@ -63,13 +63,20 @@ Adjustments are saved per photo automatically — switching photos, returning to
 library, or quitting all flush your edits to the catalog first.
 
 - **AI Denoise** runs NAFNet-SIDD on the GPU (~13s for a 24MP frame on an RTX 3090).
-  It is per-photo and must be re-run after reopening a photo.
+  The result is kept on disk, so reopening the photo brings it straight back.
 - **Presets** save the current adjustments under a name and apply them to any other
   photo. Saving over an existing name replaces it. Presets live in the catalog, so
   they are shared across every folder in your library.
 - `\` toggles the before/after view.
-- Batch export applies exposure and lens corrections but **not** AI denoise, since that
-  is a multi-second GPU pass per photo.
+- **Double-click** the photo to switch between fitting the window and 100%. Zoomed in,
+  the view re-renders from every pixel of the photo (this needs a CUDA GPU; without one
+  it stays at preview resolution).
+- **Highlights** and **Shadows** move whole regions and keep the texture inside them.
+  RAW files also start with a camera-like contrast curve.
+- Photos edited before that engine existed keep their old look. **Update to new tone
+  engine**, at the top of the Basic panel, moves one over with its slider values intact.
+- Batch export includes AI denoise for photos that have it on, using the stored result
+  when there is one and running the model when there isn't.
 
 ## Where your data lives
 
@@ -77,6 +84,7 @@ library, or quitting all flush your edits to the catalog first.
 %LOCALAPPDATA%\RawDenoise\
   catalog.db     <- folders, photos, ratings, flags, labels, per-photo edits, presets
   thumbs\        <- cached grid thumbnails (safe to delete; they regenerate)
+  denoise\       <- AI denoise results, up to 20 GB (safe to delete; re-run to rebuild)
 models\          <- NAFNet denoise weights (~443 MB, downloaded on first denoise)
 ```
 
@@ -108,9 +116,11 @@ frame with an RTX 3090:
 Lens corrections, which additionally resample the image, run at ~15 ms (68 fps).
 Without CUDA the renderer falls back to the CPU proxy automatically.
 
-Export always uses the full-resolution CPU path, so the exported file is the real
-image, not the proxy. `core/tone_pipeline.py` and `core/lens_correction.py` remain
-the reference implementations and the GPU path is held to them by parity tests.
+Export always renders the full-resolution image, not the proxy. Tone runs through
+`core/tone_engine.py` for both, on the GPU when there is one. Photos still on the legacy
+tone engine export through the CPU code in `core/tone_pipeline.py`, exactly as before;
+its GPU preview, and the one for `core/lens_correction.py`, are held to the CPU versions
+by parity tests.
 
 ## Tests
 

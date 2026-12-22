@@ -88,3 +88,33 @@ def test_new_image_is_refitted_when_not_zoomed(qt_app):
 
 def test_setting_an_image_before_any_layout_does_not_crash(qt_app):
     ImageView().set_image(_image())
+
+
+# ---------- proxy shown at the photo's real size ----------
+
+
+def test_swapping_proxy_for_full_resolution_does_not_move_the_view(qt_app):
+    view = ImageView()
+    view.resize(400, 300)
+    view.show()
+    qt_app.processEvents()
+    full = _image(1600, 1066)
+    view.set_image(_image(400, 266), full.size())
+    view.zoom_to_actual_size()
+    assert _scale_of(view) == pytest.approx(1.0 / view.devicePixelRatioF())
+    assert view.needs_detail()
+    before = view.mapToScene(view.viewport().rect().center())
+
+    view.set_image(full, full.size())
+
+    assert view.mapToScene(view.viewport().rect().center()) == before
+    assert not view.needs_detail()
+
+
+def test_a_fitted_photo_does_not_need_detail(qt_app):
+    view = ImageView()
+    view.resize(400, 300)
+    view.show()
+    qt_app.processEvents()
+    view.set_image(_image(800, 533), _image(1600, 1066).size())
+    assert not view.needs_detail()

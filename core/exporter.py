@@ -8,6 +8,8 @@ from typing import Callable, Iterable
 import numpy as np
 from PIL import Image
 
+from core.denoise import apply_denoise_result, blend_denoised
+from core.denoise_cache import DenoiseCache
 from core.display import linear_to_srgb8
 from core.edit_state import EditState
 from core.lens_correction import apply_lens_correction
@@ -16,6 +18,7 @@ from core.tone_pipeline import apply_tone
 
 ProgressCallback = Callable[[int, int], None]
 CancelCheck = Callable[[], bool]
+DenoiserFactory = Callable[[], object]  # deferred: loading the model is slow
 
 
 @dataclass(frozen=True)
@@ -38,15 +41,35 @@ def export_jpeg(rgb: np.ndarray, path: str, quality: int) -> None:
     Image.fromarray(srgb8).save(Path(path), format="JPEG", quality=quality)
 
 
-def render_with_edits(photo_path: str | Path, edits: EditState) -> np.ndarray:
-    """Decode a photo and apply its saved adjustments.
+def render_with_edits(
+    photo_path: str | Path,
+    edits: EditState,
+    denoise_cache: DenoiseCache | None = None,
+    get_denoiser: DenoiserFactory | None = None,
+) -> np.ndarray:
+    """Decode a photo and apply its saved adjustments, denoise included.
 
-    AI denoise is deliberately *not* run here: it is a multi-second GPU pass per photo,
-    so a batch export applies the cheap, deterministic adjustments only.
+    The denoise result normally comes from the cache; the model only runs for a photo
+    that has denoise on but no stored result.
     """
     raw_image = load_raw(photo_path)
-    corrected = apply_lens_correction(raw_image.rgb, edits.lens)
-    return apply_tone(corrected, edits.tone)
+    base = raw_image.rgb
+    if edits.denoise_enabled:
+        denoised = _denoise(photo_path, base, denoise_cache, get_denoiser)
+        base = blend_denoised(base, denoised, edits.denoise_amount)
+    corrected = apply_lens_correction(base, edits.lens)
+    return apply_tone(corrected, edits.tone, raw_image.scene_linear)
+
+
+def _denoise(photo_path, rgb, denoise_cache, get_denoiser) -> np.ndarray:
+    result = denoise_cache.get(photo_path) if denoise_cache is not None else None
+    if result is None or result.shape != rgb.shape:
+        if get_denoiser is None:
+            raise ValueError("photo needs AI denoise, but no denoiser is available")
+        result = get_denoiser().denoise(linear_to_srgb8(rgb))
+        if denoise_cache is not None:
+            denoise_cache.put(photo_path, result)
+    return apply_denoise_result(rgb, result)
 
 
 def export_photos(
@@ -55,6 +78,8 @@ def export_photos(
     quality: int,
     progress_cb: ProgressCallback | None = None,
     should_cancel: CancelCheck | None = None,
+    denoise_cache: DenoiseCache | None = None,
+    get_denoiser: DenoiserFactory | None = None,
 ) -> BatchExportResult:
     """Export each photo to `output_dir` as a JPEG, applying that photo's own edits.
 
@@ -72,7 +97,7 @@ def export_photos(
         if should_cancel is not None and should_cancel():
             return BatchExportResult(exported=exported, failed=failed, cancelled=True)
         try:
-            rendered = render_with_edits(photo.path, photo.edits)
+            rendered = render_with_edits(photo.path, photo.edits, denoise_cache, get_denoiser)
             export_jpeg(rendered, str(_unique_destination(output_dir, photo.filename)), quality)
             exported += 1
         except Exception:

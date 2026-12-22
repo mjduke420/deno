@@ -8,15 +8,20 @@ with a cheap mock instead of the real network.
 """
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Protocol
 
 import numpy as np
 from PIL import Image
 
+from core.display import linear_to_srgb8, srgb8_to_linear
+
 MODEL_DIR = Path(__file__).parent.parent / "models"
 DEFAULT_TILE_SIZE = 512
 DEFAULT_OVERLAP = 32
+_ROWS_PER_JOB = 128
 
 TileFn = Callable[[np.ndarray], np.ndarray]  # uint8 HxWx3 tile in -> uint8 HxWx3 tile out, same shape
 
@@ -59,6 +64,36 @@ def denoise_tiled(
 
     blended = output / np.clip(weight, 1e-6, None)
     return np.clip(blended, 0, 255).astype(np.uint8)
+
+
+def apply_denoise_result(original: np.ndarray, denoised_srgb8: np.ndarray) -> np.ndarray:
+    """Carry the model's 8-bit result over to the full-precision linear original.
+
+    The model only speaks 8-bit sRGB (that is what it was trained on), but adopting
+    its output wholesale would discard the 16-bit RAW decode and leave every later
+    edit working on quantised data. Instead take only what the model *changed*, so
+    detail it left alone keeps its original bit depth.
+    """
+    result = np.empty_like(original, dtype=np.float32)
+
+    def fill(start: int) -> None:
+        rows = slice(start, start + _ROWS_PER_JOB)
+        source = original[rows]
+        correction = srgb8_to_linear(denoised_srgb8[rows]) - srgb8_to_linear(linear_to_srgb8(source))
+        result[rows] = np.clip(source + correction, 0.0, 1.0)
+
+    # NumPy releases the GIL, so this really does run in parallel. It matters because
+    # opening a photo waits for it.
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+        list(pool.map(fill, range(0, original.shape[0], _ROWS_PER_JOB)))
+    return result
+
+
+def blend_denoised(original: np.ndarray, denoised: np.ndarray, amount: float) -> np.ndarray:
+    """Blend toward the original so fine detail the model smoothed away comes back."""
+    if amount >= 1.0:
+        return denoised
+    return (original + (denoised - original) * amount).astype(np.float32)
 
 
 def _tile_starts(length: int, tile_size: int, stride: int) -> list[int]:

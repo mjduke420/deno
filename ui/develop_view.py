@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import (
     QFileDialog,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.denoise import NafnetDenoiser
+from core.denoise_cache import DenoiseCache
 from core.display import to_qimage
 from core.edit_state import EditState
 from core.exporter import export_jpeg
@@ -37,6 +38,7 @@ from ui.workers import DenoiseWorker
 
 JPEG_FILE_FILTER = "JPEG (*.jpg *.jpeg)"
 _PANEL_WIDTH = 300
+_DETAIL_DELAY_MS = 150  # let a slider or zoom settle before rendering every pixel
 
 
 def format_shooting_info(path: str, raw_image: RawImage) -> str:
@@ -53,18 +55,24 @@ class DevelopView(QWidget):
     edits_changed = Signal()  # any adjustment changed; the window persists them
     status_message = Signal(str)
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(self, parent: QWidget | None = None, denoise_cache: DenoiseCache | None = None):
         super().__init__(parent)
 
-        self.pipeline = Pipeline()
+        self.pipeline = Pipeline(denoise_cache=denoise_cache)
         self._denoiser: NafnetDenoiser | None = None
         self._denoise_worker: DenoiseWorker | None = None
+        self._denoising_path: str | None = None
         self._original_qimage: QImage | None = None
         self._current_qimage: QImage | None = None
         self._current_path: str | None = None
         self.showing_before = False
 
         self.image_view = ImageView(self)
+        self._detail_timer = QTimer(self)
+        self._detail_timer.setSingleShot(True)
+        self._detail_timer.setInterval(_DETAIL_DELAY_MS)
+        self._detail_timer.timeout.connect(self._render_detail)
+        self.image_view.zoom_changed.connect(self._request_detail)
         self.histogram = HistogramWidget(self)
         self.exposure_panel = ExposurePanel(self)
         self.lens_panel = LensPanel(self)
@@ -129,11 +137,7 @@ class DevelopView(QWidget):
         self._push_edits_into_panels(self.pipeline.edit_state())
 
         self.showing_before = False
-        # Built at preview resolution too, so opening a photo doesn't pay for a
-        # full-resolution gamma pass just to have a "before" to toggle to.
-        self._original_qimage = to_qimage(
-            self.pipeline.preview.render(LensSettings(), ToneSettings())
-        )
+        self._refresh_original()
         self._refresh_view()
         self.status_message.emit(format_shooting_info(path, raw_image))
         return True
@@ -147,22 +151,27 @@ class DevelopView(QWidget):
             return
         self.pipeline.apply_edit_state(state)
         self._push_edits_into_panels(state)
+        self._refresh_original()
         self._refresh_view()
         self.edits_changed.emit()
 
     def _push_edits_into_panels(self, state: EditState) -> None:
         self.exposure_panel.set_settings(state.tone)
         self.lens_panel.set_settings(state.lens)
-        # Denoise has to be re-run per photo, so the checkbox always starts clear —
-        # but the strength the photo was saved with is restored.
-        self.denoise_panel.set_checkbox_checked_silently(False)
+        denoised = self.pipeline.denoise_enabled and self.pipeline.has_denoised_base
+        self.denoise_panel.set_checkbox_checked_silently(denoised)
         self.denoise_panel.set_amount_silently(state.denoise_amount)
-        self.denoise_panel.show_idle()
+        if not self.is_denoising():
+            needs_rerun = state.denoise_enabled and not denoised
+            self.denoise_panel.show_idle("Tick to run denoise again for this photo." if needs_rerun else "")
 
     # ---------- adjustments ----------
 
     def _on_tone_settings_changed(self, settings: ToneSettings) -> None:
+        engine_changed = settings.engine != self.pipeline.tone.engine
         self.pipeline.tone = settings
+        if engine_changed:
+            self._refresh_original()
         self._refresh_view()
         self.edits_changed.emit()
 
@@ -193,7 +202,7 @@ class DevelopView(QWidget):
             self.edits_changed.emit()
             return
 
-        if self.pipeline.has_denoised_base:
+        if self.pipeline.restore_denoise():
             self.pipeline.denoise_enabled = True
             self._refresh_view()
             self.edits_changed.emit()
@@ -204,6 +213,7 @@ class DevelopView(QWidget):
     def _start_denoise_worker(self) -> None:
         self.denoise_panel.set_checkbox_enabled(False)
         self.denoise_panel.show_progress(0, 1)
+        self._denoising_path = self._current_path
 
         self._denoise_worker = DenoiseWorker(self.pipeline, self._get_or_create_denoiser, self)
         self._denoise_worker.progress.connect(self.denoise_panel.show_progress)
@@ -219,10 +229,10 @@ class DevelopView(QWidget):
     def _on_denoise_finished(self) -> None:
         self.denoise_panel.set_checkbox_enabled(True)
         self.denoise_panel.show_idle("Denoise complete.")
-        # run_denoise discards its result if a different photo was loaded mid-run.
+        if self._denoising_path not in (None, self._current_path):
+            return  # finished for a photo that is no longer open; its result is cached
         self.pipeline.denoise_enabled = self.pipeline.has_denoised_base
-        if not self.pipeline.has_denoised_base:
-            self.denoise_panel.set_checkbox_checked_silently(False)
+        self.denoise_panel.set_checkbox_checked_silently(self.pipeline.denoise_enabled)
         self._refresh_view()
         self.edits_changed.emit()
 
@@ -269,7 +279,31 @@ class DevelopView(QWidget):
         self.histogram.set_image(preview)
         self._apply_view_mode()
 
+    def _refresh_original(self) -> None:
+        # Preview resolution, so opening a photo doesn't pay for a full-resolution
+        # pass just to have a "before" to toggle to.
+        self._original_qimage = to_qimage(self.pipeline.render_original())
+
     def _apply_view_mode(self) -> None:
         qimage = self._original_qimage if self.showing_before else self._current_qimage
         if qimage is not None:
-            self.image_view.set_image(qimage)
+            self.image_view.set_image(qimage, self._full_size())
+            self._request_detail()
+
+    def _full_size(self) -> QSize:
+        height, width = self.pipeline.raw.rgb.shape[:2]
+        return QSize(width, height)
+
+    def _request_detail(self) -> None:
+        """Replace the proxy with real pixels once things settle, if zoomed in."""
+        if self.pipeline.raw is not None and self.image_view.needs_detail():
+            self._detail_timer.start()
+        else:
+            self._detail_timer.stop()
+
+    def _render_detail(self) -> None:
+        if self.pipeline.raw is None or not self.image_view.needs_detail():
+            return
+        detail = self.pipeline.render_detail(original=self.showing_before)
+        if detail is not None:
+            self.image_view.set_image(to_qimage(detail), self._full_size())

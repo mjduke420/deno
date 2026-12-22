@@ -10,7 +10,9 @@ from typing import Protocol
 
 import numpy as np
 
-from core.display import linear_to_srgb8, srgb8_to_linear
+from core.denoise import apply_denoise_result, blend_denoised
+from core.denoise_cache import DenoiseCache
+from core.display import linear_to_srgb8
 from core.edit_state import DEFAULT_DENOISE_AMOUNT, EditState
 from core.lens_correction import LensSettings, apply_lens_correction
 from core.preview_renderer import PreviewRenderer
@@ -23,8 +25,12 @@ class Denoiser(Protocol):
 
 
 class Pipeline:
-    def __init__(self, preview: PreviewRenderer | None = None) -> None:
+    def __init__(
+        self, preview: PreviewRenderer | None = None, denoise_cache: DenoiseCache | None = None
+    ) -> None:
         self._raw: RawImage | None = None
+        self._path: str | None = None
+        self._denoise_cache = denoise_cache
         self._denoised_base: np.ndarray | None = None  # linear RGB, cached until reload/re-denoise
         self.lens = LensSettings()
         self.tone = ToneSettings()
@@ -50,6 +56,7 @@ class Pipeline:
 
     def load(self, path: str) -> RawImage:
         self._raw = load_raw(path)
+        self._path = path
         self._denoised_base = None
         self._blended_base = None
         self.denoise_enabled = False
@@ -76,14 +83,29 @@ class Pipeline:
     def apply_edit_state(self, state: EditState) -> None:
         """Restore a photo's saved adjustments.
 
-        `denoise_enabled` is remembered here, but `render` only uses a denoised base
-        once one actually exists for the loaded file — so a photo saved with denoise on
-        shows un-denoised until the GPU pass has been re-run for it.
+        A photo saved with denoise on gets its result back from the cache. If that has
+        been cleared, it shows un-denoised until the GPU pass is run for it again.
         """
         self.tone = state.tone
         self.lens = state.lens
         self.denoise_enabled = state.denoise_enabled
         self.denoise_amount = state.denoise_amount
+        if self.denoise_enabled:
+            self.restore_denoise()
+
+    def restore_denoise(self) -> bool:
+        """Make sure a denoised base is loaded, from the cache if need be. Returns
+        False when there is none and the model has to be run."""
+        if self.has_denoised_base:
+            return True
+        if self._raw is None or self._path is None or self._denoise_cache is None:
+            return False
+        stored = self._denoise_cache.get(self._path)
+        if stored is None or stored.shape != self._raw.rgb.shape:
+            return False
+        self._denoised_base = apply_denoise_result(self._raw.rgb, stored)
+        self._blended_base = None
+        return True
 
     def run_denoise(self, denoiser: Denoiser, progress_cb=None) -> None:
         """Blocking (intended to run on a background thread). Denoises the neutral base
@@ -96,19 +118,14 @@ class Pipeline:
         """
         if self._raw is None:
             raise ValueError("No RAW file loaded")
-        raw_at_start = self._raw
+        raw_at_start, path_at_start = self._raw, self._path
         original = raw_at_start.rgb
-        noisy_srgb8 = linear_to_srgb8(original)
-        denoised_srgb8 = denoiser.denoise(noisy_srgb8, progress_cb=progress_cb)
+        denoised_srgb8 = denoiser.denoise(linear_to_srgb8(original), progress_cb=progress_cb)
+        if self._denoise_cache is not None and path_at_start is not None:
+            self._denoise_cache.put(path_at_start, denoised_srgb8)
 
         if self._raw is raw_at_start:
-            # The model only speaks 8-bit sRGB (that is what it was trained on), but
-            # adopting its output wholesale would discard the 16-bit RAW decode and
-            # leave every later edit working on quantised data. Instead take only what
-            # the model *changed* and apply that to the full-precision original, so
-            # detail the model left alone keeps its original bit depth.
-            noise = srgb8_to_linear(denoised_srgb8) - srgb8_to_linear(noisy_srgb8)
-            self._denoised_base = np.clip(original + noise, 0.0, 1.0).astype(np.float32)
+            self._denoised_base = apply_denoise_result(original, denoised_srgb8)
             self._blended_base = None
             self._invalidate_preview_source()
 
@@ -117,10 +134,27 @@ class Pipeline:
         if self._raw is None:
             raise ValueError("No RAW file loaded")
         img = apply_lens_correction(self._base_image(), self.lens)
-        return apply_tone(img, self.tone)
+        return apply_tone(img, self.tone, self._raw.scene_linear)
 
     def render_preview(self) -> np.ndarray:
         """Screen-resolution render as 8-bit sRGB, fast enough for live slider feedback."""
+        self._sync_preview()
+        return self.preview.render(self.lens, self.tone)
+
+    def render_original(self) -> np.ndarray:
+        """Preview of the photo with no adjustments: the "before" view."""
+        self._sync_preview()
+        return self.preview.render(LensSettings(), ToneSettings(engine=self.tone.engine))
+
+    def render_detail(self, original: bool = False) -> np.ndarray | None:
+        """Every pixel, as 8-bit sRGB, for judging focus and noise zoomed in. None
+        without a GPU, where it would freeze the window for seconds."""
+        self._sync_preview()
+        if original:
+            return self.preview.render_full(LensSettings(), ToneSettings(engine=self.tone.engine))
+        return self.preview.render_full(self.lens, self.tone)
+
+    def _sync_preview(self) -> None:
         if self._raw is None:
             raise ValueError("No RAW file loaded")
         base = self._base_image()
@@ -129,8 +163,7 @@ class Pipeline:
         # the noisy proxy on the GPU after a denoise run finished.
         if not self.preview.has_image or self._preview_source is not base:
             self._preview_source = base
-            self.preview.set_image(base)
-        return self.preview.render(self.lens, self.tone)
+            self.preview.set_image(base, self._raw.scene_linear)
 
     def _base_image(self) -> np.ndarray:
         if not self._using_denoised_base():
@@ -138,13 +171,9 @@ class Pipeline:
         if self._denoise_amount >= 1.0:
             return self._denoised_base
         if self._blended_base is None:
-            # Blend toward the original so fine detail the model smoothed away comes
-            # back. Cached, so the identity-based preview check stays stable and this
+            # Cached, so the identity-based preview check stays stable and this
             # full-resolution op doesn't run per frame.
-            original = self._raw.rgb
-            self._blended_base = (
-                original + (self._denoised_base - original) * self._denoise_amount
-            ).astype(np.float32)
+            self._blended_base = blend_denoised(self._raw.rgb, self._denoised_base, self._denoise_amount)
         return self._blended_base
 
     def _using_denoised_base(self) -> bool:
@@ -160,4 +189,4 @@ class Pipeline:
             self._preview_source = None
             return
         self._preview_source = self._base_image()
-        self.preview.set_image(self._preview_source)
+        self.preview.set_image(self._preview_source, self._raw.scene_linear)

@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from core.builtin_presets import seed_builtin_presets
 from core.catalog import Catalog, Photo, PhotoFilter, default_catalog_dir
+from core.denoise_cache import DenoiseCache
 from core.scanner import read_metadata
 from core.thumbnails import ThumbnailCache
 from ui.develop_view import DevelopView
@@ -44,6 +45,7 @@ class MainWindow(QMainWindow):
         catalog_dir = Path(catalog_dir or default_catalog_dir())
         self.catalog = Catalog(catalog_dir / "catalog.db")
         self.thumbnail_cache = ThumbnailCache(catalog_dir / "thumbs")
+        self.denoise_cache = DenoiseCache(catalog_dir / "denoise")
         self.thumbnail_loader = ThumbnailLoader(self.thumbnail_cache, self)
         self.thumbnail_loader.start()
 
@@ -96,7 +98,7 @@ class MainWindow(QMainWindow):
         library_page.setStretchFactor(1, 1)
         library_page.setSizes([280, 1200])
 
-        self.develop_view = DevelopView(self)
+        self.develop_view = DevelopView(self, denoise_cache=self.denoise_cache)
         self.develop_view.edits_changed.connect(self._on_edits_changed)
         self.develop_view.status_message.connect(self._show_status)
         self.develop_view.preset_panel.apply_requested.connect(self._on_preset_apply)
@@ -216,6 +218,7 @@ class MainWindow(QMainWindow):
         self.catalog.remove_folder(folder_id)
         for path in removed_paths:
             self.thumbnail_cache.discard(path)
+            self.denoise_cache.discard(path)
 
         self.refresh_folders()
         self.refresh_photos()
@@ -329,7 +332,7 @@ class MainWindow(QMainWindow):
         photos = [self.catalog.get_photo(photo.id) or photo for photo in photos]
 
         self.library_export_panel.show_progress(0, len(photos))
-        self._export_worker = BatchExportWorker(photos, output_dir, quality, self)
+        self._export_worker = BatchExportWorker(photos, output_dir, quality, self, self.denoise_cache)
         self._export_worker.progress.connect(self.library_export_panel.show_progress)
         self._export_worker.finished_ok.connect(self._on_export_finished)
         self._export_worker.failed.connect(self._on_export_failed)

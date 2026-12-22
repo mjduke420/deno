@@ -1,6 +1,6 @@
 from core.edit_state import EditState
 from core.lens_correction import LensSettings
-from core.tone_pipeline import ToneSettings
+from core.tone_pipeline import ENGINE_CURRENT, ENGINE_LEGACY, ToneSettings
 
 
 def test_default_state_round_trips():
@@ -54,3 +54,33 @@ def test_is_default_distinguishes_edited_from_untouched():
     assert EditState().is_default()
     assert not EditState(denoise_enabled=True).is_default()
     assert not EditState(tone=ToneSettings(exposure=0.5)).is_default()
+
+
+# ---------- tone engine version ----------
+
+
+def test_edits_saved_before_engines_existed_stay_on_the_legacy_engine():
+    for saved in (
+        '{"tone": {"exposure": 2.0}}',
+        '{"lens": {"vignetting": 20.0}}',
+        '{"denoise_enabled": true}',
+    ):
+        assert EditState.from_json(saved).tone.engine == ENGINE_LEGACY
+
+
+def test_untouched_photos_move_to_the_current_engine():
+    """Merely opening a photo used to save an all-defaults record."""
+    assert EditState.from_json('{"tone": {"exposure": 0.0}, "denoise_amount": 0.75}') == EditState()
+
+
+def test_engine_round_trips():
+    for engine in (ENGINE_LEGACY, ENGINE_CURRENT):
+        state = EditState(tone=ToneSettings(exposure=1.0, engine=engine))
+        assert EditState.from_json(state.to_json()) == state
+
+
+def test_a_preset_does_not_change_the_photos_engine():
+    preset = EditState(tone=ToneSettings(contrast=30.0, engine=ENGINE_LEGACY))
+    assert preset.merged_with(EditState()).tone.engine == ENGINE_CURRENT
+    legacy_photo = EditState(tone=ToneSettings(engine=ENGINE_LEGACY))
+    assert EditState(tone=ToneSettings(contrast=30.0)).merged_with(legacy_photo).tone.engine == ENGINE_LEGACY

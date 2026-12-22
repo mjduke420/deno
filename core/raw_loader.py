@@ -25,6 +25,7 @@ class RawImage:
     focal_length_mm: float | None
     aperture: float | None
     shutter_speed: float | None
+    scene_linear: bool = False  # straight off the sensor, so it still needs a base curve
 
 
 def load_raw(path: str | Path) -> RawImage:
@@ -53,6 +54,7 @@ def _load_raw_file(path: Path) -> RawImage:
         focal_length_mm=other.focal_length if other else None,
         aperture=other.aperture if other else None,
         shutter_speed=other.shutter_speed if other else None,
+        scene_linear=True,
     )
 
 
