@@ -1,4 +1,4 @@
-"""The current tone engine: local Highlights/Shadows and a camera-like base curve.
+"""The second tone engine: local Highlights/Shadows and a camera-like base curve.
 
 Written once, in torch, and used by both the interactive preview and the export (on
 the GPU when there is one, on the CPU otherwise), so the two cannot drift apart.
@@ -6,7 +6,8 @@ the GPU when there is one, on the CPU otherwise), so the two cannot drift apart.
 Anything that looks at a neighbourhood works from a fixed-size reduction of the whole
 photo rather than from its pixels, so a screen-sized proxy and the full-size export
 come out the same. `core.tone_pipeline.apply_tone` is the entry point; photos edited
-before this engine existed stay on the legacy one there.
+before this engine existed stay on the legacy one there. Newer photos use
+`core.develop_engine`; this one is kept as it was for the photos edited with it.
 """
 from __future__ import annotations
 

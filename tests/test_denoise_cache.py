@@ -14,7 +14,7 @@ def photo(tmp_path):
 
 
 def _result(seed=0, size=32):
-    return np.random.default_rng(seed).integers(0, 256, (size, size + 8, 3), dtype=np.uint8)
+    return np.random.default_rng(seed).integers(0, 4096, (size, size + 8, 3), dtype=np.uint16)
 
 
 def test_result_survives_a_restart_exactly(tmp_path, photo):
@@ -49,7 +49,7 @@ def test_discard_removes_the_result(tmp_path, photo):
 
 
 def test_least_recently_used_results_are_dropped_over_the_limit(tmp_path):
-    cache = DenoiseCache(tmp_path / "c", max_bytes=9_000)  # each entry is about 4 KB
+    cache = DenoiseCache(tmp_path / "c", max_bytes=18_000)  # each entry is about 7 KB
     photos = []
     for index in range(3):
         path = tmp_path / f"{index}.CR3"
@@ -65,3 +65,17 @@ def test_least_recently_used_results_are_dropped_over_the_limit(tmp_path):
     assert cache.get(photos[1]) is None
     assert cache.get(photos[0]) is not None
     assert cache.get(photos[2]) is not None
+
+
+def test_results_from_the_banded_8_bit_format_are_not_reused(tmp_path, photo):
+    import cv2
+
+    from core.thumbnails import cache_key
+
+    cache = DenoiseCache(tmp_path / "c")
+    old = tmp_path / "c" / f"{cache_key(photo)}.png"
+    cv2.imwrite(str(old), _result().astype(np.uint8))
+
+    assert cache.get(photo) is None
+    cache.put(photo, _result())
+    assert not old.exists()

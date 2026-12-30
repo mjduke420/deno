@@ -128,3 +128,13 @@ def test_widget_renders_without_error(qt_app):
 
     widget.set_image(_solid(90))
     widget.grab()
+
+
+def test_counts_and_clipping_match_a_plain_numpy_count():
+    img = np.random.default_rng(3).integers(0, 256, (67, 91, 3), dtype=np.uint8)
+    expected = [np.bincount(img[..., channel].ravel(), minlength=BINS) for channel in range(3)]
+
+    np.testing.assert_array_equal(compute_histogram(img), expected)
+    shadows, highlights = clipping_fractions(img)
+    assert shadows == pytest.approx(np.any(img <= 1, axis=-1).mean())
+    assert highlights == pytest.approx(np.any(img >= 254, axis=-1).mean())

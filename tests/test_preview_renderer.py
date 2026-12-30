@@ -249,3 +249,24 @@ def test_full_resolution_render_is_unavailable_without_a_gpu():
     renderer = PreviewRenderer(use_gpu=False)
     renderer.set_image(_test_image())
     assert renderer.render_full(LensSettings(), ToneSettings()) is None
+
+
+@requires_gpu
+def test_a_gpu_failure_only_costs_that_frame(monkeypatch):
+    """Another program can fill the card for a moment. That must not leave the sliders
+    on the slow CPU path until the app is restarted."""
+    renderer = PreviewRenderer(use_gpu=True)
+    renderer.set_image(_test_image())
+    working = renderer._render_gpu
+
+    def out_of_memory(*args, **kwargs):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(renderer, "_render_gpu", out_of_memory)
+    fallback = renderer.render(LensSettings(), ToneSettings(contrast=20.0))
+    assert fallback.shape == _test_image().shape
+    monkeypatch.setattr(renderer, "_render_gpu", working)
+
+    monkeypatch.setattr(renderer, "_render_cpu", out_of_memory)
+    renderer.render(LensSettings(), ToneSettings(contrast=20.0))
+    assert renderer.is_gpu

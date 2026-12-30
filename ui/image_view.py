@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QGraphicsPixmapItem, QGraphicsScene, QGraphicsView
 
 class ImageView(QGraphicsView):
     zoom_changed = Signal()
+    resized = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -54,6 +55,14 @@ class ImageView(QGraphicsView):
         self._user_zoomed = True
         self.zoom_changed.emit()
 
+    def fitted_long_edge(self, photo: QSize) -> int:
+        """How many screen pixels the photo's long edge covers when fitted to the window."""
+        if photo.isEmpty():
+            return 0
+        view = self.viewport().size()
+        scale = min(view.width() / photo.width(), view.height() / photo.height())
+        return round(max(photo.width(), photo.height()) * scale * self.devicePixelRatioF())
+
     def pixmap_size(self) -> QSize:
         return self._pixmap_item.pixmap().size()
 
@@ -67,6 +76,7 @@ class ImageView(QGraphicsView):
         super().resizeEvent(event)
         if self._has_image and not self._user_zoomed:
             self.fit_to_window()
+        self.resized.emit()
 
     def wheelEvent(self, event) -> None:
         zoom_factor = 1.25 if event.angleDelta().y() > 0 else 0.8

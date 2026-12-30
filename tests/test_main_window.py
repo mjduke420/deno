@@ -10,6 +10,7 @@ from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from core.denoise import DENOISE_MAX
 from core.edit_state import EditState
 from core.preview_renderer import gpu_available
 from core.scanner import scan_folder
@@ -616,8 +617,8 @@ def _select_directory(window, label: str) -> None:
 
 
 class _FakeDenoiser:
-    def denoise(self, rgb_uint8, progress_cb=None):
-        return 255 - rgb_uint8
+    def denoise(self, rgb, progress_cb=None):
+        return DENOISE_MAX - rgb
 
 
 def test_denoise_is_still_on_after_reopening_a_photo(window):
@@ -641,7 +642,7 @@ def test_removing_a_folder_evicts_its_denoise_results(window, monkeypatch):
     photo = window.grid_model.photo_at(0)
     window.open_in_develop(photo)
     window.develop_view.pipeline.run_denoise(_FakeDenoiser())
-    assert window.denoise_cache.get(photo.path) is not None
+    assert window.denoise_cache.get(photo.path, wide=True) is not None
 
     window._on_remove_folder(photo.folder_id)
 
@@ -672,3 +673,36 @@ def test_zooming_in_shows_full_resolution_pixels(window, shoot):
     view._render_detail()
 
     assert view.image_view.pixmap_size().width() == 3000
+
+
+def test_a_burst_of_slider_moves_renders_only_the_latest(window, qt_app, monkeypatch):
+    """If moves arrive faster than frames, drawing each one leaves the photo trailing
+    behind the mouse."""
+    window.open_in_develop(window.grid_model.photo_at(0))
+    view = window.develop_view
+    qt_app.processEvents()
+    rendered = []
+    render = view.pipeline.render_preview
+
+    def counting_render():
+        rendered.append(view.pipeline.tone.contrast)
+        return render()
+
+    monkeypatch.setattr(view.pipeline, "render_preview", counting_render)
+
+    for value in range(1, 21):
+        view.exposure_panel._sliders["contrast"].setValue(value)
+    qt_app.processEvents()
+
+    assert rendered == [20.0]
+
+
+@pytest.mark.raw_only
+def test_a_jpeg_given_on_the_command_line_is_refused(window, tmp_path, monkeypatch):
+    shown = []
+    monkeypatch.setattr("ui.main_window.QMessageBox.information", lambda *args: shown.append(args))
+    jpeg = tmp_path / "export.jpg"
+    Image.new("RGB", (8, 8)).save(jpeg)
+    window.load_raw_file(str(jpeg))
+    assert len(shown) == 1
+    assert not window.develop_view.has_photo()

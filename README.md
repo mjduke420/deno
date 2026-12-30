@@ -4,7 +4,7 @@ A Lightroom-style photo manager and RAW editor: catalog your shoots, cull them w
 star ratings, develop the keepers with GPU AI denoise, and batch-export portfolio JPEGs.
 
 Non-destructive and reference-in-place — your original RAW files are never modified,
-moved or copied.
+moved or copied. (Importing copies photos off a camera; the camera is only read.)
 
 ### Library
 
@@ -50,6 +50,11 @@ Every panel collapses — click its title bar to fold away a section you aren't 
 
 - **Add Folder…** (`Ctrl+O`) catalogs a folder recursively. Re-scanning is safe — it
   refreshes file metadata and *never* touches your ratings or edits.
+- **Import from Camera…** (`Ctrl+Shift+I`) opens by itself when a camera is connected over
+  USB or a memory card is inserted (Linux). It copies new RAW files into dated folders such
+  as `2026 July/2026_07_20`, and checks each copy against the original.
+- **File > Import Settings…** sets the destination (`Desktop/RAW` at first), how folders are
+  laid out, and whether the panel opens by itself.
 - Filter by folder, minimum star rating, flag and colour label.
 - **Batch Export** sends either the selected photos or everything matching the current
   filter to a folder of JPEGs, each rendered with its own saved adjustments.
@@ -69,17 +74,25 @@ Culling keys (apply to the whole selection):
 Adjustments are saved per photo automatically — switching photos, returning to the
 library, or quitting all flush your edits to the catalog first.
 
-- **AI Denoise** runs NAFNet-SIDD on the GPU (~13s for a 24MP frame on an RTX 3090).
+- **AI Denoise** runs NAFNet-SIDD on the GPU (~19s for a 24MP frame on an RTX 3090).
   The result is kept on disk, so reopening the photo brings it straight back.
 - **Presets** save the current adjustments under a name and apply them to any other
   photo. Saving over an existing name replaces it. Presets live in the catalog, so
   they are shared across every folder in your library.
+- **Tone Curve, Color Mixer, Color Grading, Detail and Calibration** work on the same scales
+  as Lightroom's.
+- **Settings from Lightroom File…** (`Ctrl+L`) reads the settings stored in a JPEG exported by
+  Lightroom, or an `.xmp` sidecar. Masks, healing, crop, grain and vignettes are not carried
+  over; the status bar says when a file had any.
+- `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo, `Ctrl+Shift+C` / `Ctrl+Shift+V` copy and paste
+  settings, `Ctrl+Shift+R` resets. The filmstrip below the photo switches photos.
 - `\` toggles the before/after view.
 - **Double-click** the photo to switch between fitting the window and 100%. Zoomed in,
   the view re-renders from every pixel of the photo (this needs a CUDA GPU; without one
   it stays at preview resolution).
 - **Highlights** and **Shadows** move whole regions and keep the texture inside them.
-  RAW files also start with a camera-like contrast curve.
+  RAW files start from a colour profile fitted to Lightroom's output, with lens corrections
+  for the lenses it knows (RF50mm F1.8 and RF100-400mm).
 - Photos edited before that engine existed keep their old look. **Update to new tone
   engine**, at the top of the Basic panel, moves one over with its slider values intact.
 - Batch export includes AI denoise for photos that have it on, using the stored result
@@ -100,7 +113,8 @@ made. Back it up. Deleting `thumbs/` only costs regeneration time.
 
 ## Supported formats
 
-RAW: CR3, CR2, ORF, NEF, ARW, DNG, RAF, RW2, PEF, SRW — plus JPEG, PNG and TIFF.
+RAW only: CR3, CR2, ORF, NEF, ARW, DNG, RAF, RW2, PEF, SRW. JPEGs and other images in the same
+folders are ignored; JPEG is what deno exports.
 
 ## Performance notes
 
@@ -120,11 +134,17 @@ frame with an RTX 3090:
 | CPU, screen-resolution proxy | 163 ms |
 | **GPU, resident proxy** | **4.8 ms** (206 fps) |
 
+These figures are for the older engines. The current engine takes about 40 ms per slider move
+in the full window, histogram and painting included.
+
 Lens corrections, which additionally resample the image, run at ~15 ms (68 fps).
 Without CUDA the renderer falls back to the CPU proxy automatically.
 
-Export always renders the full-resolution image, not the proxy. Tone runs through
-`core/tone_engine.py` for both, on the GPU when there is one. Photos still on the legacy
+Develop always works from the RAW decode, never the embedded JPEG. The preview has at least
+one rendered pixel per screen pixel. Export always renders the full-resolution image. Both
+run `core/develop_engine.py`, on the GPU when there is one. Its numbers live in
+`core/profile.npz`, which `tools/fit_profile.py` fits to pairs of a RAW and its Lightroom
+export. Photos on the second engine use `core/tone_engine.py`. Photos still on the legacy
 tone engine export through the CPU code in `core/tone_pipeline.py`, exactly as before;
 its GPU preview, and the one for `core/lens_correction.py`, are held to the CPU versions
 by parity tests.

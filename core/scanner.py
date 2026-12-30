@@ -6,6 +6,7 @@ scroll into view, so adding a large shoot stays fast.
 from __future__ import annotations
 
 import io
+import os
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -15,10 +16,9 @@ import rawpy
 from PIL import ExifTags, Image
 
 from core.catalog import Catalog, format_timestamp
+from core.formats import is_photo
 
-RAW_SUFFIXES = {".cr3", ".cr2", ".orf", ".arw", ".nef", ".dng", ".raf", ".rw2", ".pef", ".srw"}
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
-SUPPORTED_SUFFIXES = RAW_SUFFIXES | IMAGE_SUFFIXES
 
 _EXIF_DATETIME_FORMAT = "%Y:%m:%d %H:%M:%S"
 _EXIF_TAG_IDS = {name: tag_id for tag_id, name in ExifTags.TAGS.items()}
@@ -55,12 +55,19 @@ class ScanResult:
 
 
 def find_photos(folder: str | Path) -> Iterator[Path]:
-    """Yield supported photo files under `folder`, recursively, in stable order."""
+    """Yield RAW files under `folder`, recursively, in stable order.
+
+    Hidden files and folders inside it (.venv, .git, macOS ._ stubs) are skipped.
+    """
     root = Path(folder)
     if not root.is_dir():
         return
-    for path in sorted(root.rglob("*")):
-        if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES:
+    found = []
+    for directory, subfolders, filenames in os.walk(root):
+        subfolders[:] = [name for name in subfolders if not name.startswith(".")]
+        found.extend(Path(directory, name) for name in filenames if not name.startswith("."))
+    for path in sorted(found):
+        if is_photo(path) and path.is_file():
             yield path
 
 

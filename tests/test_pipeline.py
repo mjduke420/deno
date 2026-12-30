@@ -3,6 +3,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from core.denoise import DENOISE_MAX
 from core.denoise_cache import DenoiseCache
 from core.edit_state import EditState
 from core.pipeline import Pipeline
@@ -13,9 +14,9 @@ class _FakeDenoiser:
     def __init__(self):
         self.call_count = 0
 
-    def denoise(self, rgb_uint8, progress_cb=None):
+    def denoise(self, rgb, progress_cb=None):
         self.call_count += 1
-        return np.clip(rgb_uint8.astype(np.int16) + 10, 0, 255).astype(np.uint8)
+        return np.clip(rgb.astype(np.int32) + 160, 0, DENOISE_MAX).astype(np.uint16)
 
 
 def _make_raw_image(size: int = 8) -> RawImage:
@@ -94,14 +95,14 @@ def test_disabling_denoise_returns_the_preview_to_the_original():
 
 
 def test_denoise_preserves_the_full_precision_of_the_raw_decode():
-    """The model works in 8-bit sRGB, but its output must not quantise the 16-bit
+    """The model's result is stored at 12 bits, but that must not quantise the 16-bit
     decode — only the correction it computed should be applied."""
 
     class _NoOpDenoiser:
         """Returns its input unchanged, so the correction is exactly zero."""
 
-        def denoise(self, rgb_uint8, progress_cb=None):
-            return rgb_uint8
+        def denoise(self, rgb, progress_cb=None):
+            return rgb
 
     pipeline = Pipeline()
     # Values deliberately between 8-bit steps, which a round-trip would flatten.
@@ -113,13 +114,13 @@ def test_denoise_preserves_the_full_precision_of_the_raw_decode():
     pipeline.run_denoise(_NoOpDenoiser())
 
     np.testing.assert_allclose(pipeline._denoised_base, fine_detail, atol=1e-6)
-    assert len(np.unique(pipeline._denoised_base)) > 200, "8-bit round-trip flattened the data"
+    assert len(np.unique(pipeline._denoised_base)) > 200, "the round-trip flattened the data"
 
 
 def test_denoise_correction_is_applied_to_the_original():
     class _BrighteningDenoiser:
-        def denoise(self, rgb_uint8, progress_cb=None):
-            return np.clip(rgb_uint8.astype(np.int16) + 20, 0, 255).astype(np.uint8)
+        def denoise(self, rgb, progress_cb=None):
+            return np.clip(rgb.astype(np.int32) + 320, 0, DENOISE_MAX).astype(np.uint16)
 
     pipeline = Pipeline()
     pipeline._raw = _make_raw_image(size=16)
@@ -202,11 +203,11 @@ def test_stale_denoise_result_is_discarded_if_a_new_file_loads_mid_run():
     pipeline._raw = _make_raw_image()
 
     class _SlowDenoiserThatSwitchesFiles:
-        def denoise(self, rgb_uint8, progress_cb=None):
+        def denoise(self, rgb, progress_cb=None):
             # Simulate a new file being opened on the main thread while this
             # (worker-thread) denoise call is still in flight.
             pipeline._raw = _make_raw_image(size=4)
-            return np.clip(rgb_uint8.astype(np.int16) + 10, 0, 255).astype(np.uint8)
+            return np.clip(rgb.astype(np.int32) + 160, 0, DENOISE_MAX).astype(np.uint16)
 
     pipeline.run_denoise(_SlowDenoiserThatSwitchesFiles())
 

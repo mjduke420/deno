@@ -3,9 +3,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from core import formats
 from core.catalog import Catalog
 from core.scanner import (
-    SUPPORTED_SUFFIXES,
     _parse_exif_datetime,
     find_photos,
     read_metadata,
@@ -56,9 +56,24 @@ def test_find_photos_on_a_nonexistent_folder_yields_nothing(tmp_path):
     assert list(find_photos(tmp_path / "nope")) == []
 
 
+def test_find_photos_skips_hidden_files_and_folders(tmp_path):
+    """A .venv or .git holds icons, not photos, and macOS leaves ._ stubs on cards."""
+    _make_jpeg(tmp_path / "keep.jpg")
+    _make_jpeg(tmp_path / ".venv" / "lib" / "icon.jpg")
+    _make_jpeg(tmp_path / "shoot" / ".cache" / "thumb.jpg")
+    _make_jpeg(tmp_path / "shoot" / "._keep.jpg")
+
+    assert [p.name for p in find_photos(tmp_path)] == ["keep.jpg"]
+
+
+def test_find_photos_searches_a_hidden_folder_when_asked_to(tmp_path):
+    _make_jpeg(tmp_path / ".private" / "a.jpg")
+    assert [p.name for p in find_photos(tmp_path / ".private")] == ["a.jpg"]
+
+
 def test_common_raw_formats_are_supported():
     for suffix in (".cr3", ".cr2", ".orf", ".nef", ".arw", ".dng"):
-        assert suffix in SUPPORTED_SUFFIXES
+        assert suffix in formats.PHOTO_SUFFIXES
 
 
 # ---------- metadata ----------
@@ -186,3 +201,28 @@ def test_scan_registers_the_folder(tmp_path, catalog):
     folders = catalog.list_folders()
     assert len(folders) == 1
     assert Path(folders[0].path) == tmp_path.resolve()
+
+
+# ---------- RAW only ----------
+
+
+@pytest.mark.raw_only
+def test_jpegs_beside_the_raws_are_ignored(tmp_path):
+    for name in ("IMG_1.CR3", "IMG_2.cr3", "P1.ORF"):
+        (tmp_path / name).write_bytes(b"raw")
+    for name in ("IMG_1.jpg", "IMG_2.JPEG", "scan.tif", "shot.png"):
+        (tmp_path / name).write_bytes(b"image")
+    assert [path.name for path in find_photos(tmp_path)] == ["IMG_1.CR3", "IMG_2.cr3", "P1.ORF"]
+
+
+@pytest.mark.raw_only
+def test_jpegs_already_in_the_catalog_are_hidden_but_kept(catalog, tmp_path):
+    folder = catalog.add_folder(tmp_path)
+    catalog.upsert_photo(folder, tmp_path / "raw" / "IMG_1.CR3", filename="IMG_1.CR3")
+    hidden = catalog.upsert_photo(folder, tmp_path / "final" / "IMG_1.jpg", filename="IMG_1.jpg")
+    catalog.set_rating(hidden, 5)
+
+    assert [photo.filename for photo in catalog.query_photos()] == ["IMG_1.CR3"]
+    assert catalog.count_photos() == 1
+    assert catalog.list_directories() == [str(tmp_path / "raw")]
+    assert catalog.get_photo(hidden).rating == 5

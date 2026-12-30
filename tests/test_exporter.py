@@ -2,6 +2,7 @@ import numpy as np
 from PIL import Image
 
 from core.catalog import Photo
+from core.denoise import DENOISE_MAX
 from core.denoise_cache import DenoiseCache
 from core.edit_state import EditState
 from core.exporter import export_jpeg, export_photos, render_with_edits
@@ -187,9 +188,9 @@ class _FakeDenoiser:
     def __init__(self):
         self.calls = 0
 
-    def denoise(self, rgb_uint8, progress_cb=None):
+    def denoise(self, rgb, progress_cb=None):
         self.calls += 1
-        return np.clip(rgb_uint8.astype(np.int16) + 40, 0, 255).astype(np.uint8)
+        return np.clip(rgb.astype(np.int32) + 640, 0, DENOISE_MAX).astype(np.uint16)
 
 
 def _mean(path):

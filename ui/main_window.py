@@ -1,7 +1,7 @@
 """Main window: coordinates the Library and Develop modules over a shared catalog."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -20,11 +20,18 @@ from PySide6.QtWidgets import (
 )
 
 from core.builtin_presets import seed_builtin_presets
+from core.camera_import import CameraSource, ImportResult
 from core.catalog import Catalog, Photo, PhotoFilter, default_catalog_dir
 from core.denoise_cache import DenoiseCache
+from core.edit_state import EditState
+from core.formats import is_photo
+from core.lightroom_xmp import edits_for, read_lightroom_settings
 from core.scanner import read_metadata
 from core.thumbnails import ThumbnailCache
+from ui.camera_workers import CameraWatcher
 from ui.develop_view import DevelopView
+from ui.filmstrip import Filmstrip
+from ui.import_dialog import ImportDialog, describe
 from ui.library_view import LibraryView, PhotoGridModel
 from ui.module_tabs import ModuleTabs
 from ui.panels.filter_panel import FilterPanel
@@ -52,6 +59,10 @@ class MainWindow(QMainWindow):
         self._scan_worker: ScanWorker | None = None
         self._export_worker: BatchExportWorker | None = None
         self._current_photo: Photo | None = None
+        self._copied_edits: EditState | None = None
+        self._cameras: list[CameraSource] = []
+        self._camera_watcher: CameraWatcher | None = None
+        self.import_dialog: ImportDialog | None = None
 
         # Edits are flushed on a short delay, plus on photo switch and on close, so a
         # slider drag doesn't hammer the database but nothing is ever lost.
@@ -105,9 +116,21 @@ class MainWindow(QMainWindow):
         self.develop_view.preset_panel.save_requested.connect(self._on_preset_save)
         self.develop_view.preset_panel.delete_requested.connect(self._on_preset_delete)
 
+        self.filmstrip = Filmstrip(self.grid_model)
+        self.filmstrip.open_requested.connect(self.open_in_develop)
+        self.filmstrip.rating_requested.connect(self._on_rating_requested)
+        self.filmstrip.flag_requested.connect(self._on_flag_requested)
+        self.filmstrip.color_label_requested.connect(self._on_color_label_requested)
+        develop_page = QWidget()
+        develop_layout = QVBoxLayout(develop_page)
+        develop_layout.setContentsMargins(0, 0, 0, 0)
+        develop_layout.setSpacing(0)
+        develop_layout.addWidget(self.develop_view, 1)
+        develop_layout.addWidget(self.filmstrip)
+
         self.pages = QStackedWidget(self)
         self.pages.addWidget(library_page)
-        self.pages.addWidget(self.develop_view)
+        self.pages.addWidget(develop_page)
         self.setCentralWidget(self.pages)
 
         # Module switcher lives in the menu bar's right corner, always reachable.
@@ -126,6 +149,31 @@ class MainWindow(QMainWindow):
         self.add_folder_action = file_menu.addAction("&Add Folder…")
         self.add_folder_action.setShortcut(QKeySequence("Ctrl+O"))
         self.add_folder_action.triggered.connect(self.add_folder_dialog)
+
+        self.import_action = file_menu.addAction("&Import from Camera…")
+        self.import_action.setShortcut(QKeySequence("Ctrl+Shift+I"))
+        self.import_action.triggered.connect(self.show_import)
+
+        settings_action = file_menu.addAction("Import &Settings…")
+        settings_action.triggered.connect(lambda *_: self._ensure_import_dialog().edit_settings(self))
+
+        edit_menu = self.menuBar().addMenu("&Edit")
+        for text, keys, handler in (
+            ("&Undo", "Ctrl+Z", self.develop_view.undo),
+            ("&Redo", "Ctrl+Shift+Z", self.develop_view.redo),
+            (None, None, None),
+            ("&Copy Settings", "Ctrl+Shift+C", self.copy_settings),
+            ("&Paste Settings", "Ctrl+Shift+V", self.paste_settings),
+            ("Re&set Settings", "Ctrl+Shift+R", self.develop_view.reset_edits),
+            (None, None, None),
+            ("Settings from &Lightroom File…", "Ctrl+L", self.lightroom_settings_dialog),
+        ):
+            if text is None:
+                edit_menu.addSeparator()
+                continue
+            action = edit_menu.addAction(text)
+            action.setShortcut(QKeySequence(keys))
+            action.triggered.connect(lambda _checked=False, run=handler: run())
 
         view_menu = self.menuBar().addMenu("&View")
         library_action = view_menu.addAction("&Library")
@@ -152,6 +200,8 @@ class MainWindow(QMainWindow):
         self.grid_model.set_photos(photos)
         total = self.catalog.count_photos(PhotoFilter())
         self.filter_panel.set_summary(f"{len(photos)} of {total} photos")
+        if self._current_photo is not None:
+            self.filmstrip.show_photo(self._current_photo.id)
 
     # ---------- folders ----------
 
@@ -302,6 +352,133 @@ class MainWindow(QMainWindow):
             self.before_after_action.setChecked(False)
             self.pages.setCurrentIndex(DEVELOP_PAGE)
             self.module_tabs.set_current(DEVELOP_PAGE)
+            self.filmstrip.show_photo(photo.id)
+            self.filmstrip.setFocus()
+
+    # ---------- camera ----------
+
+    def start_camera_watch(self) -> None:
+        """Open the import panel whenever a camera or card is connected. Called by the
+        application rather than here, so a window on its own starts no polling."""
+        self._camera_watcher = CameraWatcher(self)
+        self._camera_watcher.cameras_changed.connect(self._on_cameras_changed)
+        self._camera_watcher.start()
+
+    def _on_cameras_changed(self, cameras: list[CameraSource]) -> None:
+        added = [camera for camera in cameras if camera not in self._cameras]
+        self._cameras = cameras
+        dialog = self.import_dialog
+        if dialog is not None and dialog.source is not None and dialog.source not in cameras:
+            dialog.camera_removed()
+        dialog = self._ensure_import_dialog()
+        if added and not dialog.is_importing():
+            if dialog.import_settings().open_automatically:
+                self._open_import(added[0])
+            else:
+                self._show_status(f"{added[0].name} connected. Import from the File menu.")
+
+    def show_import(self) -> None:
+        if self.import_dialog is not None and self.import_dialog.is_importing():
+            self.import_dialog.raise_()
+        elif self._cameras:
+            self._open_import(self._cameras[0])
+        else:
+            QMessageBox.information(
+                self,
+                "No camera found",
+                "Connect your camera with a USB cable and turn it on, or insert its memory card.\n"
+                "The import panel opens by itself once it is found.",
+            )
+
+    def _ensure_import_dialog(self) -> ImportDialog:
+        if self.import_dialog is None:
+            self.import_dialog = ImportDialog(self.catalog, self)
+            self.import_dialog.imported.connect(self._on_imported)
+        return self.import_dialog
+
+    def _open_import(self, camera: CameraSource) -> None:
+        self._ensure_import_dialog().open_camera(camera)
+        self.import_dialog.show()
+        self.import_dialog.raise_()
+
+    def _on_imported(self, result: ImportResult, destination: Path) -> None:
+        self.refresh_folders()
+        if result.imported and self.pages.currentIndex() == LIBRARY_PAGE:
+            self.filter_panel.select_directory(str(result.imported[-1].resolve().parent))
+        self.refresh_photos()
+        self._show_status(describe(result).splitlines()[0])
+
+    # ---------- copying settings between photos ----------
+
+    def _target_photos(self) -> list[Photo]:
+        if self.pages.currentIndex() == DEVELOP_PAGE:
+            return [self._current_photo] if self._current_photo is not None else []
+        return self.library_view.selected_photos()
+
+    def copy_settings(self) -> None:
+        self.flush_pending_edits()
+        photos = self._target_photos()
+        if not photos:
+            self._show_status("Select the photo to copy settings from")
+            return
+        self._copied_edits = self.catalog.load_edits(photos[0].id)
+        self._show_status(f"Copied settings from {photos[0].filename}")
+
+    def paste_settings(self) -> None:
+        photos = self._target_photos()
+        if self._copied_edits is None or not photos:
+            self._show_status("Copy settings from a photo first" if photos else "Select the photos to paste onto")
+            return
+        self.flush_pending_edits()
+        for photo in photos:
+            self._give_edits(photo, self._copied_edits)
+        self._show_status(f"Pasted settings onto {len(photos)} photo(s)")
+
+    def _give_edits(self, photo: Photo, edits: EditState) -> None:
+        """Replace a photo's look with `edits`, engine included: they were made for that
+        engine and would look different on another. Denoise stays the photo's own."""
+        look = edits.merged_with(self.catalog.load_edits(photo.id))
+        look = replace(look, tone=replace(look.tone, engine=edits.tone.engine))
+        if self._current_photo is not None and photo.id == self._current_photo.id and self.develop_view.has_photo():
+            self.develop_view.apply_edit_state(look)
+            self.flush_pending_edits()
+            return
+        self.catalog.save_edits(photo.id, look)
+        refreshed = self.catalog.get_photo(photo.id)
+        if refreshed is not None:
+            self.grid_model.update_photo(refreshed)
+
+    def lightroom_settings_dialog(self) -> None:
+        photos = self._target_photos()
+        if not photos:
+            self._show_status("Select a photo to apply Lightroom settings to")
+            return
+        beside = Path(photos[0].path).with_suffix(".jpg")
+        start = beside if beside.exists() else beside.parent
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Take settings from a Lightroom export or sidecar", str(start), "Lightroom files (*.jpg *.jpeg *.xmp)"
+        )
+        if path:
+            self.apply_lightroom_settings(path, photos)
+
+    def apply_lightroom_settings(self, path: str, photos: list[Photo]) -> None:
+        try:
+            settings = read_lightroom_settings(path)
+        except OSError as exc:
+            QMessageBox.warning(self, "Could not read file", str(exc))
+            return
+        if settings is None:
+            QMessageBox.information(
+                self, "No Lightroom settings", f"{Path(path).name} has no Lightroom develop settings in it."
+            )
+            return
+        self.flush_pending_edits()
+        for photo in photos:
+            self._give_edits(photo, edits_for(settings, photo.path))
+        message = f"Applied Lightroom settings to {len(photos)} photo(s)"
+        if settings.not_supported:
+            message += f". Not carried over: {', '.join(settings.not_supported)}"
+        self._show_status(message)
 
     # ---------- batch export ----------
 
@@ -427,6 +604,9 @@ class MainWindow(QMainWindow):
         if not photo_path.is_file():
             QMessageBox.warning(self, "File not found", str(photo_path))
             return
+        if not is_photo(photo_path):
+            QMessageBox.information(self, "Not a RAW file", f"deno only opens RAW files, and {photo_path.name} isn't one.")
+            return
 
         try:
             folder_id = self.catalog.add_folder(photo_path.parent)
@@ -475,6 +655,18 @@ class MainWindow(QMainWindow):
                     )
                     event.ignore()
                     return
+
+        if self.import_dialog is not None and not self.import_dialog.shut_down():
+            QMessageBox.information(
+                self, "Still finishing", "The camera import is still stopping. Try closing again in a moment."
+            )
+            event.ignore()
+            return
+        if self._camera_watcher is not None:
+            self._camera_watcher.stop()
+            if not self._camera_watcher.wait(25000):  # longer than its slowest question to the desktop
+                event.ignore()
+                return
 
         self.flush_pending_edits()
         self.thumbnail_loader.stop()

@@ -1,6 +1,6 @@
 """Disk cache of AI denoise results, so a photo only pays for its GPU pass once.
 
-Stores the model's own 8-bit output losslessly. The full-precision result is rebuilt
+Stores the denoiser's own 12-bit output losslessly. The full-precision result is rebuilt
 from that and the RAW, so nothing is lost by not storing it. Safe to delete: photos
 that need a result again are simply denoised again.
 """
@@ -13,7 +13,7 @@ import numpy as np
 
 from core.thumbnails import cache_key
 
-DEFAULT_MAX_BYTES = 20 * 1024**3  # several hundred 24MP photos
+DEFAULT_MAX_BYTES = 20 * 1024**3  # about 400 24MP photos
 _FAST_PNG = [cv2.IMWRITE_PNG_COMPRESSION, 1]
 
 
@@ -23,32 +23,40 @@ class DenoiseCache:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max_bytes
 
-    def path_for(self, photo_path: str | Path) -> Path:
+    def path_for(self, photo_path: str | Path, wide: bool = False) -> Path:
+        """`wide` results belong to the current engine's decode, which has other colours."""
+        return self.cache_dir / f"{cache_key(photo_path)}.{'wide.' if wide else ''}12bit.png"
+
+    def _old_path_for(self, photo_path: str | Path) -> Path:
+        """Where the first, 8-bit format lived. Those results are banded, so never read."""
         return self.cache_dir / f"{cache_key(photo_path)}.png"
 
-    def get(self, photo_path: str | Path) -> np.ndarray | None:
-        """The stored 8-bit RGB result, or None if there isn't a usable one."""
+    def get(self, photo_path: str | Path, wide: bool = False) -> np.ndarray | None:
+        """The stored 12-bit RGB result, or None if there isn't a usable one."""
         try:
-            entry = self.path_for(photo_path)
+            entry = self.path_for(photo_path, wide)
             encoded = np.fromfile(entry, dtype=np.uint8)
             entry.touch()  # recently used, so pruned last
         except OSError:
             return None
         if encoded.size == 0:
             return None
-        bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
-        return None if bgr is None else cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        bgr = cv2.imdecode(encoded, cv2.IMREAD_UNCHANGED)
+        if bgr is None or bgr.dtype != np.uint16 or bgr.ndim != 3:
+            return None
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
-    def put(self, photo_path: str | Path, rgb_uint8: np.ndarray) -> None:
+    def put(self, photo_path: str | Path, rgb: np.ndarray, wide: bool = False) -> None:
         """Store a result. Failing to (disk full, photo gone) only costs a re-run later."""
         try:
-            entry = self.path_for(photo_path)
-            ok, encoded = cv2.imencode(".png", cv2.cvtColor(rgb_uint8, cv2.COLOR_RGB2BGR), _FAST_PNG)
+            entry = self.path_for(photo_path, wide)
+            ok, encoded = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), _FAST_PNG)
             if not ok:
                 return
             staging = entry.with_suffix(".partial")
             encoded.tofile(staging)
             staging.replace(entry)
+            self._old_path_for(photo_path).unlink(missing_ok=True)
         except OSError:
             return
         self._prune(keep=entry)
@@ -56,6 +64,8 @@ class DenoiseCache:
     def discard(self, photo_path: str | Path) -> None:
         try:
             self.path_for(photo_path).unlink(missing_ok=True)
+            self.path_for(photo_path, wide=True).unlink(missing_ok=True)
+            self._old_path_for(photo_path).unlink(missing_ok=True)
         except OSError:
             pass  # source file already gone, so its key can't be computed
 

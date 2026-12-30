@@ -21,6 +21,9 @@ class LensSettings:
     distortion: float = 0.0  # -100..100 (negative = pull corners in, positive = push corners out)
     vignetting: float = 0.0  # -100..100 (negative = darken corners, positive = brighten corners)
     remove_chromatic_aberration: bool = False
+    # Automatic corrections from core.lens_profile, for lenses it knows. Only the current
+    # engine has them, so this changes nothing about photos edited before.
+    use_profile: bool = True
 
 
 def apply_lens_correction(rgb: np.ndarray, settings: LensSettings, pixel_scale: float = 1.0) -> np.ndarray:

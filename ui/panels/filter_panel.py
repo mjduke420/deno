@@ -126,6 +126,12 @@ class FilterPanel(QWidget):
             self.folder_tree.setCurrentItem(restored)
         self.folder_tree.blockSignals(False)
 
+    def select_directory(self, directory: str) -> None:
+        """Show one directory, if the tree has it."""
+        item = self._find_item(directory, None)
+        if item is not None:
+            self.folder_tree.setCurrentItem(item)
+
     def set_summary(self, text: str) -> None:
         self.summary_label.setText(text)
 

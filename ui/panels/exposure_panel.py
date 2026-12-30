@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
 
 from core.tone_pipeline import (
     ENGINE_CURRENT,
-    ENGINE_LEGACY,
     MAX_TEMPERATURE,
     MIN_TEMPERATURE,
     ToneSettings,
@@ -36,6 +35,7 @@ _SLIDER_SPECS = [
     ("shadows", "Shadows", -100, 100, 1.0, "Tone"),
     ("whites", "Whites", -100, 100, 1.0, "Tone"),
     ("blacks", "Blacks", -100, 100, 1.0, "Tone"),
+    ("texture", "Texture", -100, 100, 1.0, "Presence"),
     ("clarity", "Clarity", -100, 100, 1.0, "Presence"),
     ("dehaze", "Dehaze", -100, 100, 1.0, "Presence"),
     ("vibrance", "Vibrance", -100, 100, 1.0, "Presence"),
@@ -55,6 +55,9 @@ class ResettableSlider(QSlider):
         self.setValue(self._default_value)
         event.accept()
 
+    def wheelEvent(self, event) -> None:
+        event.ignore()  # let the panel scroll, rather than change whatever is under the mouse
+
 
 class ExposurePanel(QWidget):
     settings_changed = Signal(object)  # emits a ToneSettings
@@ -73,8 +76,8 @@ class ExposurePanel(QWidget):
 
         self.update_engine_button = QPushButton("Update to new tone engine")
         self.update_engine_button.setToolTip(
-            "This photo was edited with the old Highlights and Shadows.\n"
-            "Updating keeps your slider values but changes how the photo looks."
+            "This photo was edited with an earlier version of the renderer.\n"
+            "Updating unlocks the curve, colour and detail panels. It keeps your slider values but changes how the photo looks."
         )
         self.update_engine_button.setVisible(False)
         self.update_engine_button.clicked.connect(self._on_update_engine)
@@ -132,7 +135,7 @@ class ExposurePanel(QWidget):
         user edit and overwrite the very settings being loaded.
         """
         self._settings = settings
-        self.update_engine_button.setVisible(settings.engine == ENGINE_LEGACY)
+        self.update_engine_button.setVisible(settings.engine != ENGINE_CURRENT)
         for field_name, slider in self._sliders.items():
             value = getattr(settings, field_name)
             divisor = self._divisors[field_name]
