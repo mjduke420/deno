@@ -149,6 +149,19 @@ tone engine export through the CPU code in `core/tone_pipeline.py`, exactly as b
 its GPU preview, and the one for `core/lens_correction.py`, are held to the CPU versions
 by parity tests.
 
+## Rust version
+
+A rewrite in Rust is under way in `crates/`; the plan and its state are in
+`docs/plans/rust-rewrite.md`. It has no window yet. The Python version gets no new features.
+
+```bash
+cargo test --workspace                                # quick tests
+cargo test --release --workspace -- --include-ignored # also against the Python version and the real catalog
+cargo run --release -p deno-cli -- info photo.CR3
+```
+
+The second needs the recorded references: see `tests/reference/README.md`.
+
 ## Tests
 
 ```bash

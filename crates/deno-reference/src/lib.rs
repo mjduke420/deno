@@ -1,0 +1,117 @@
+//! What the Python version rendered, recorded by `tools/make_reference.py`. For tests only, so
+//! anything wrong with the files is a panic that says what to do about it.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+pub struct Info {
+    pub path: PathBuf,
+    pub width: usize,
+    pub height: usize,
+    pub lens_model: Option<String>,
+    pub focal_length_mm: Option<f64>,
+    pub aperture: Option<f64>,
+    pub iso: Option<f64>,
+}
+
+pub struct Reference {
+    folder: PathBuf,
+    pub name: String,
+    pub info: Info,
+}
+
+/// Rows of RGB pixels.
+pub struct Pixels {
+    pub width: usize,
+    pub height: usize,
+    pub values: Vec<f32>,
+}
+
+/// Every photo recorded, in order.
+pub fn all() -> Vec<Reference> {
+    let folder = std::env::var_os("DENO_REFERENCE").map_or_else(
+        || {
+            std::env::home_dir()
+                .expect("no home directory")
+                .join(".local/share/deno-reference")
+        },
+        PathBuf::from,
+    );
+    // Written last, so it is only there when the set is complete.
+    assert!(
+        folder.join("manifest.json").exists(),
+        "no references in {}: run `.venv/bin/python -m tools.make_reference`",
+        folder.display()
+    );
+    let mut found: Vec<Reference> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .map(|folder| {
+            let info = std::fs::read(folder.join("info.json")).unwrap();
+            Reference {
+                name: folder.file_name().unwrap().to_string_lossy().into_owned(),
+                info: serde_json::from_slice(&info).unwrap(),
+                folder,
+            }
+        })
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
+impl Reference {
+    /// Pixels as recorded: 0..1 for float files, 0..255 or 0..65535 for the others.
+    pub fn pixels(&self, file: &str) -> Pixels {
+        read_npy(&self.folder.join(file))
+    }
+}
+
+fn read_npy(path: &Path) -> Pixels {
+    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    assert_eq!(
+        &bytes[..8],
+        b"\x93NUMPY\x01\x00",
+        "{}: not a version 1 .npy file",
+        path.display()
+    );
+    let data = 10 + usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    let header = std::str::from_utf8(&bytes[10..data]).unwrap();
+    assert!(header.contains("'fortran_order': False"), "{header}");
+    let between = |start: &str, end: char| {
+        let rest = &header[header.find(start).unwrap() + start.len()..];
+        &rest[..rest.find(end).unwrap()]
+    };
+    let shape: Vec<usize> = between("'shape': (", ')')
+        .split(',')
+        .filter_map(|size| size.trim().parse().ok())
+        .collect();
+    let [height, width, 3] = shape[..] else {
+        panic!("{}: expected rows of RGB, got {shape:?}", path.display());
+    };
+    let data = &bytes[data..];
+    let values: Vec<f32> = match between("'descr': '", '\'') {
+        "|u1" => data.iter().map(|&value| f32::from(value)).collect(),
+        "<u2" => data
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&value| f32::from(u16::from_le_bytes(value)))
+            .collect(),
+        "<f4" => data
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&value| f32::from_le_bytes(value))
+            .collect(),
+        other => panic!("{}: unexpected number type {other}", path.display()),
+    };
+    assert_eq!(values.len(), width * height * 3, "{}", path.display());
+    Pixels {
+        width,
+        height,
+        values,
+    }
+}
