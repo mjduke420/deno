@@ -6,5 +6,6 @@ publish.workspace = true
 description = "Reads and renders photos from the command line, for tests and comparisons"
 
 [dependencies]
+deno-gpu.workspace = true
 deno-raw.workspace = true
 png = "0.18"

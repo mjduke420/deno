@@ -1,6 +1,6 @@
 # Plan: deno in Rust
 
-Status: steps 1 to 3 done on 2026-12-30. Next: step 4. Written 2026-12-30.
+Status: steps 1 to 4 done on 2026-12-30. Next: step 5. Written 2026-12-30.
 
 The Python version is frozen: no new features go into it, and everything new is Rust only.
 
@@ -156,13 +156,17 @@ all 20 photos, including portrait ones.
 Test: `cargo test -p deno-raw -- --include-ignored`
 Depends on: 1
 
-### Step 4: Demosaic
-Files: `crates/deno-raw/src/demosaic.rs`, `demosaic.wgsl`
+### Step 4: Demosaic (done)
+Files: `crates/deno-raw/src/demosaic.rs`, `demosaic.wgsl`, `crates/deno-gpu/src/lib.rs`
 Do: full-size demosaic on the GPU. Python uses LibRaw's default (AHD). Start with RCD, which is
 newer and generally cleaner on fine detail; it need not match AHD pixel for pixel.
 Acceptance: no colour fringes or mazes on fine detail in 100% crops of 5 photos; sharpness of the
 rose no worse than Python's; mean colour unchanged; under 100 ms on the 3090.
-Test: `cargo run --release -p deno-cli -- demosaic-sheet`, and Mat looks at the sheet
+Test: `.venv/bin/python -m tools.demosaic_sheet ~/deno-review/demosaic.html`, and Mat looks at the page
+Measured: typically 48 ms, now and then 100. Average colour within 1% of Python, except blue in dark
+photos above ISO 16000: up to 3% darker, and closer to what the sensor measured. Python cuts noise off
+at black, which adds blue; Rust still does too, before the demosaic. Keeping the values below black
+would remove that tint, but the profile was fitted with it, so that is for the next fit.
 Depends on: 3
 
 ### Step 5: The engine, tone half

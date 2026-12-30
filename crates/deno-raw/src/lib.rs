@@ -7,7 +7,9 @@
 mod cameras;
 mod color;
 mod decode;
+mod demosaic;
 mod image;
 
 pub use decode::{Bayer, Error, Metadata, RawPhoto, Turn, read};
+pub use demosaic::Demosaicer;
 pub use image::Image;

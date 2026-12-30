@@ -1,15 +1,19 @@
 //! Reads and renders photos from the command line, for tests and comparisons.
 
 use std::error::Error;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use deno_raw::{Image, RawPhoto};
+use deno_gpu::Gpu;
+use deno_raw::{Demosaicer, Image, RawPhoto};
 
 const USAGE: &str = "\
 deno-cli info <photo>               what the file says about the shot
-deno-cli half <photo> <out.png>     the undeveloped photo at half size, for a look";
+deno-cli half <photo> <out.png>     the undeveloped photo at half size, for a look
+deno-cli demosaic <photo> <out.npy>  the undeveloped photo at full size, for tools/demosaic_sheet.py";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -17,6 +21,7 @@ fn main() -> ExitCode {
     let result = match arguments[..] {
         ["info", photo] => info(Path::new(photo)),
         ["half", photo, out] => half(Path::new(photo), Path::new(out)),
+        ["demosaic", photo, out] => demosaic(Path::new(photo), Path::new(out)),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -53,14 +58,53 @@ fn half(photo: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let image = raw.half_size();
     println!("half size in {} ms", start.elapsed().as_millis());
-    // Never replaces a file: a slip of the keyboard must not cost a photo.
-    let file =
-        std::fs::File::create_new(out).map_err(|error| format!("{}: {error}", out.display()))?;
-    write_png(file, &image)
+    write_png(create(out)?, &image)
+}
+
+fn demosaic(photo: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+    let raw = read(photo)?;
+    let gpu = Gpu::new()?;
+    let demosaicer = Demosaicer::new(&gpu)?;
+    let start = Instant::now();
+    let image = demosaicer.image(&gpu, &raw)?;
+    println!(
+        "full size in {} ms, copying included, on {}",
+        start.elapsed().as_millis(),
+        gpu.name
+    );
+    write_npy(create(out)?, &image)
+}
+
+/// Never replaces a file: a slip of the keyboard must not cost a photo.
+fn create(path: &Path) -> Result<BufWriter<File>, String> {
+    let file = File::create_new(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(BufWriter::new(file))
+}
+
+/// Linear ProPhoto, 16-bit, as a NumPy array.
+fn write_npy(mut out: impl Write, image: &Image) -> Result<(), Box<dyn Error>> {
+    let mut header = format!(
+        "{{'descr': '<u2', 'fortran_order': False, 'shape': ({}, {}, 3), }}",
+        image.height, image.width
+    );
+    // The format wants the data to start at a multiple of 64 bytes, after a line break.
+    let length = (header.len() + 11).next_multiple_of(64) - 10;
+    header = format!("{header:<0$}\n", length - 1);
+    out.write_all(b"\x93NUMPY\x01\x00")?;
+    out.write_all(&u16::try_from(header.len())?.to_le_bytes())?;
+    out.write_all(header.as_bytes())?;
+    let bytes: Vec<u8> = image
+        .pixels
+        .as_flattened()
+        .iter()
+        .flat_map(|value| ((value * 65535.0 + 0.5) as u16).to_le_bytes())
+        .collect();
+    out.write_all(&bytes)?;
+    Ok(out.flush()?)
 }
 
 /// As 8-bit sRGB, colours outside it clipped.
-fn write_png(file: std::fs::File, image: &Image) -> Result<(), Box<dyn Error>> {
+fn write_png(out: impl Write, image: &Image) -> Result<(), Box<dyn Error>> {
     const PROPHOTO_TO_SRGB: [[f32; 3]; 3] = [
         [2.0343673, -0.7275763, -0.306791],
         [-0.2288105, 1.2317439, -0.0029334],
@@ -82,11 +126,7 @@ fn write_png(file: std::fs::File, image: &Image) -> Result<(), Box<dyn Error>> {
             })
         })
         .collect();
-    let mut encoder = png::Encoder::new(
-        std::io::BufWriter::new(file),
-        image.width.try_into()?,
-        image.height.try_into()?,
-    );
+    let mut encoder = png::Encoder::new(out, image.width.try_into()?, image.height.try_into()?);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header()?.write_image_data(&bytes)?;
