@@ -14,6 +14,10 @@ pub struct Info {
     pub focal_length_mm: Option<f64>,
     pub aperture: Option<f64>,
     pub iso: Option<f64>,
+    /// How large `*_small` files are compared with the photo.
+    pub pixel_scale: f64,
+    /// The settings behind `edited_*` and `stages/`, as the catalog stores them.
+    pub edits: serde_json::Value,
 }
 
 pub struct Reference {
@@ -27,6 +31,17 @@ pub struct Pixels {
     pub width: usize,
     pub height: usize,
     pub values: Vec<f32>,
+}
+
+/// Those whose RAW file is still there, for tests that have to read it.
+pub fn with_photos() -> Vec<Reference> {
+    let (found, gone): (Vec<_>, Vec<_>) = all()
+        .into_iter()
+        .partition(|reference| reference.info.path.exists());
+    for reference in gone {
+        println!("{:<14} not tested: the photo is gone", reference.name);
+    }
+    found
 }
 
 /// Every photo recorded, in order.
@@ -66,6 +81,23 @@ impl Reference {
     /// Pixels as recorded: 0..1 for float files, 0..255 or 0..65535 for the others.
     pub fn pixels(&self, file: &str) -> Pixels {
         read_npy(&self.folder.join(file))
+    }
+
+    pub fn text(&self, file: &str) -> String {
+        std::fs::read_to_string(self.folder.join(file)).unwrap()
+    }
+
+    /// The names in a folder, without what comes after the dot. Empty if there is no folder.
+    pub fn list(&self, folder: &str) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.folder.join(folder))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| path.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 }
 

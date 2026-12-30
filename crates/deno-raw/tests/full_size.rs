@@ -12,7 +12,7 @@ fn colours_match_and_it_is_quick() {
     let gpu = Gpu::new().unwrap();
     let demosaicer = Demosaicer::new(&gpu).unwrap();
     let mut all_times = Vec::new();
-    for reference in deno_reference::all() {
+    for reference in deno_reference::with_photos() {
         let photo = read(&reference.info.path).unwrap();
         // The middle one of three: now and then the driver stops to tidy up its memory.
         let mut times = [(); 3].map(|()| {

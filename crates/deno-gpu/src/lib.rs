@@ -33,7 +33,7 @@ pub struct Kernel {
 pub struct Pass<'a> {
     pub kernel: &'a Kernel,
     /// Only the bindings this kernel uses.
-    pub buffers: &'a [(u32, &'a wgpu::Buffer)],
+    pub buffers: Vec<(u32, wgpu::Buffer)>,
     pub width: u32,
     pub height: u32,
 }
@@ -109,7 +109,7 @@ impl Gpu {
         })
     }
 
-    /// Room for `count` numbers.
+    /// Room for `count` numbers. What is in it to begin with is zeros.
     pub fn numbers(&self, label: &str, count: usize) -> wgpu::Buffer {
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),

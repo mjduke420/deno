@@ -55,13 +55,13 @@ impl Demosaicer {
                 ["upright", "falling", "green", "opposite"].map(|label| gpu.numbers(label, count));
             let result = gpu.numbers("photo", count * 3);
             let buffers = [
-                (0, &settings),
-                (1, &sensor),
-                (2, &upright),
-                (3, &falling),
-                (4, &green),
-                (5, &opposite),
-                (6, &result),
+                settings,
+                sensor,
+                upright,
+                falling,
+                green,
+                opposite,
+                result.clone(),
             ];
             let uses: [&[usize]; 4] = [
                 &[0, 1, 2, 3],
@@ -69,14 +69,16 @@ impl Demosaicer {
                 &[0, 1, 3, 4, 5],
                 &[0, 1, 2, 4, 5, 6],
             ];
-            let bound = uses.map(|uses| uses.iter().map(|&n| buffers[n]).collect::<Vec<_>>());
             let passes: Vec<Pass> = self
                 .kernels
                 .iter()
-                .zip(&bound)
-                .map(|(kernel, buffers)| Pass {
+                .zip(uses)
+                .map(|(kernel, uses)| Pass {
                     kernel,
-                    buffers,
+                    buffers: uses
+                        .iter()
+                        .map(|&n| (n as u32, buffers[n].clone()))
+                        .collect(),
                     width,
                     height,
                 })

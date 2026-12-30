@@ -302,6 +302,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "deno-engine"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "deno-core",
+ "deno-gpu",
+ "deno-reference",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
 name = "deno-gpu"
 version = "0.1.0"
 dependencies = [

@@ -252,9 +252,30 @@ def record_photo(store: Store, index: int, path: Path) -> None:
         store.save(f"{folder}/{name}_full.npy", render_finished(straight, full, state.lens, state.tone, state.look))
 
     if index in SLIDER_PHOTOS:
-        for name, state in slider_extremes().items():
-            store.save(f"{folder}/sliders/{name}.npy", develop_small(small, state, scale))
-            store.save(f"{folder}/sliders/{name}.json", json.loads(state.to_json()))
+        record_sliders(store, folder, small, scale)
+
+
+def keep_photo(store: Store, index: int, path: Path) -> None:
+    """For a photo that is no longer there: keep what was recorded, and render again only what
+    starts from the recorded decode."""
+    folder = f"{index:02d}_{path.stem}"
+    for name in json.loads((store.folder / "manifest.json").read_text())["files"]:
+        if name.startswith(f"{folder}/"):
+            store.hashes[name] = hashlib.sha256((store.folder / name).read_bytes()).hexdigest()
+            if store.checking and store.hashes[name] != store.recorded[name]:
+                store.wrong.append(name)
+    if index in SLIDER_PHOTOS:
+        scale = json.loads((store.folder / folder / "info.json").read_text())["pixel_scale"]
+        record_sliders(store, folder, np.load(store.folder / folder / "decode_small.npy"), scale)
+
+
+def record_sliders(store: Store, folder: str, small: np.ndarray, scale: float) -> None:
+    for name, state in slider_extremes().items():
+        store.save(f"{folder}/sliders/{name}.npy", develop_small(small, state, scale))
+        store.save(f"{folder}/sliders/{name}.json", json.loads(state.to_json()))
+        if state.lens == LensSettings():
+            plain = replace(state, look=replace(state.look, sharpen_amount=0.0, color_noise=0.0))
+            store.save(f"{folder}/sliders_no_detail/{name}.npy", develop_small(small, plain, scale))
 
 
 def main() -> int:
@@ -272,10 +293,13 @@ def main() -> int:
         return 0
     if options.only and not options.check:
         parser.error("--only goes with --check: a partial set would look complete")
+    recorded_before = (folder / "manifest.json").exists()
     missing = [str(path) for path in photos if not path.exists()]
     if missing:
-        print("Missing photos:", *missing, sep="\n  ")
-        return 1
+        print("These photos are gone:", *missing, sep="\n  ")
+        if not recorded_before:
+            return 1
+        print("Keeping what was recorded of them.")
     if options.check:
         manifest = json.loads((folder / "manifest.json").read_text())
         changed = [name for name, digest in rendered_by().items() if manifest["rendered_by"].get(name) != digest]
@@ -286,7 +310,7 @@ def main() -> int:
     for index, path in enumerate(photos):
         if options.only and index not in options.only:
             continue
-        record_photo(store, index, path)
+        (record_photo if path.exists() else keep_photo)(store, index, path)
         print(f"{index + 1}/{len(photos)}  {path.name}", flush=True)
     if options.check:
         unrendered = set() if options.only else set(store.recorded) - set(store.hashes)

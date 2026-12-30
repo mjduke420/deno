@@ -1,6 +1,6 @@
 # Plan: deno in Rust
 
-Status: steps 1 to 4 done on 2026-12-30. Next: step 5. Written 2026-12-30.
+Status: steps 1 to 5 done on 2026-12-30. Next: step 6. Written 2026-12-30.
 
 The Python version is frozen: no new features go into it, and everything new is Rust only.
 
@@ -169,14 +169,16 @@ at black, which adds blue; Rust still does too, before the demosaic. Keeping the
 would remove that tint, but the profile was fitted with it, so that is for the next fit.
 Depends on: 3
 
-### Step 5: The engine, tone half
-Files: `crates/deno-engine/src/{lib,params}.rs`, `shaders/tone.wgsl`
+### Step 5: The engine, tone half (done: matches to 0.001/255)
+Files: `crates/deno-engine/src/{lib,color,curves,profile}.rs`, `shaders/{common,tone,around}.wgsl`,
+`tools/export_profile.py` (writes `profile.bin`; run it after every fit)
 Do: exposure, white balance, calibration, camera profile table, Highlights/Shadows, clarity,
 texture, the slider curve and the point curves. Read the numbers from `profile.npz`, converted to
 a plain binary file by a small Python script. Curves are built on the CPU and uploaded.
 Acceptance: each stage within 1/255 mean of the reference on all 20 photos; the Python tests for
 "no slider reverses tones" ported and passing.
 Test: `cargo test -p deno-engine -- --include-ignored`
+Measured on the 3090: 1.7 ms at 1920x1280 with regions, clarity, texture and curves in use, 25 ms at 24 megapixels.
 Depends on: 1, 3
 
 ### Step 6: The engine, colour half

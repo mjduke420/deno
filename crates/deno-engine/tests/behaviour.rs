@@ -1,0 +1,252 @@
+//! What each control must and must not do, whatever the fitted numbers are. Ported from the
+//! Python version's `tests/test_develop_engine.py`.
+
+mod common;
+
+use common::{CARD, develop};
+use deno_core::settings::{Curve, EditState, LookSettings, ToneSettings};
+use deno_engine::{Photo, Stage};
+
+const SIZE: usize = 8;
+
+/// The value halfway up an evenly coloured photo.
+fn flat(color: [f32; 3], edits: &EditState) -> [f32; 3] {
+    let values = color.repeat(SIZE * SIZE);
+    let out = develop(
+        Stage::Finished,
+        SIZE,
+        SIZE,
+        &values,
+        &edits.tone,
+        &edits.look,
+    );
+    let middle = (SIZE / 2 * SIZE + SIZE / 2) * 3;
+    [out[middle], out[middle + 1], out[middle + 2]]
+}
+
+/// Greys from black to white, evenly spaced to the eye, developed one at a time.
+fn greys(edits: &EditState) -> Vec<f32> {
+    (0..=40)
+        .map(|step| flat([(step as f32 / 40.0).powf(2.2); 3], edits)[1])
+        .collect()
+}
+
+fn toned(change: impl FnOnce(&mut ToneSettings)) -> EditState {
+    let mut edits = EditState::default();
+    change(&mut edits.tone);
+    edits
+}
+
+fn looked(change: impl FnOnce(&mut LookSettings)) -> EditState {
+    let mut edits = EditState::default();
+    change(&mut edits.look);
+    edits
+}
+
+fn assert_rising(levels: &[f32], what: &str) {
+    for two in levels.windows(2) {
+        assert!(two[1] - two[0] >= -2e-3, "{what}: {levels:?}");
+    }
+}
+
+#[test]
+fn no_slider_reverses_tones() {
+    for amount in [-100.0, 100.0] {
+        let each = [
+            ("contrast", toned(|tone| tone.contrast = amount)),
+            ("highlights", toned(|tone| tone.highlights = amount)),
+            ("shadows", toned(|tone| tone.shadows = amount)),
+            ("whites", toned(|tone| tone.whites = amount)),
+            ("blacks", toned(|tone| tone.blacks = amount)),
+            ("dehaze", toned(|tone| tone.dehaze = amount)),
+            ("curve shadows", looked(|look| look.curve_shadows = amount)),
+            ("curve darks", looked(|look| look.curve_darks = amount)),
+            ("curve lights", looked(|look| look.curve_lights = amount)),
+            (
+                "curve highlights",
+                looked(|look| look.curve_highlights = amount),
+            ),
+        ];
+        for (name, edits) in each {
+            assert_rising(&greys(&edits), &format!("{name} at {amount}"));
+        }
+    }
+}
+
+#[test]
+fn all_sliders_at_once_still_do_not_reverse_tones() {
+    for signs in [
+        [1.0, -1.0, 1.0, 1.0, -1.0, 1.0],
+        [-1.0, 1.0, -1.0, -1.0, 1.0, -1.0],
+        [1.0; 6],
+    ] {
+        let edits = toned(|tone| {
+            let [contrast, highlights, shadows, whites, blacks, dehaze] =
+                signs.map(|sign| sign * 100.0);
+            *tone = ToneSettings {
+                contrast,
+                highlights,
+                shadows,
+                whites,
+                blacks,
+                dehaze,
+                ..Default::default()
+            };
+        });
+        assert_rising(&greys(&edits), &format!("{signs:?}"));
+    }
+}
+
+#[test]
+fn sliders_move_the_way_their_names_say() {
+    type Set = fn(&mut ToneSettings, f64);
+    let sliders: [(&str, f32, f64, Set); 5] = [
+        ("exposure", 0.4, 1.0, |tone, x| tone.exposure = x),
+        ("whites", 0.8, 60.0, |tone, x| tone.whites = x),
+        ("blacks", 0.15, 60.0, |tone, x| tone.blacks = x),
+        ("shadows", 0.25, 60.0, |tone, x| tone.shadows = x),
+        ("highlights", 0.8, 60.0, |tone, x| tone.highlights = x),
+    ];
+    for (name, level, reach, set) in sliders {
+        let [down, still, up] = [-reach, 0.0, reach]
+            .map(|x| flat([level.powf(2.2); 3], &toned(|tone| set(tone, x)))[1]);
+        assert!(down < still && still < up, "{name}: {down} {still} {up}");
+    }
+}
+
+#[test]
+fn a_warmer_temperature_warms_the_photo() {
+    let warmth = |kelvin| {
+        let [red, _, blue] = flat([0.2; 3], &toned(|tone| tone.temperature = kelvin));
+        red - blue
+    };
+    assert!(warmth(4000.0) < warmth(5500.0) && warmth(5500.0) < warmth(8000.0));
+}
+
+#[test]
+fn black_stays_black_with_shadows_up() {
+    let black = flat([0.0; 3], &toned(|tone| tone.shadows = 100.0));
+    assert!(black.into_iter().all(|value| value < 0.02), "{black:?}");
+}
+
+#[test]
+fn a_channel_curve_only_moves_its_channel() {
+    let bump = Curve::new([(0.0, 0.0), (128.0, 170.0), (255.0, 255.0)]).unwrap();
+    let grey = [0.2; 3];
+    let plain = flat(grey, &EditState::default());
+    let red = flat(grey, &looked(|look| look.curve_red = bump));
+    assert!(red[0] > plain[0] + 0.05, "{red:?} against {plain:?}");
+    assert!(red[0] > red[1] && red[0] > red[2]);
+}
+
+#[test]
+fn clarity_deepens_an_edge_and_leaves_flat_areas_alone() {
+    let (width, height) = (300, 200);
+    let values: Vec<f32> = (0..width * height)
+        .flat_map(|n| [if n % width < 150 { 0.1 } else { 0.25 }; 3])
+        .collect();
+    let step = |clarity| {
+        let tone = ToneSettings {
+            clarity,
+            ..Default::default()
+        };
+        let out = develop(
+            Stage::Finished,
+            width,
+            height,
+            &values,
+            &tone,
+            &LookSettings::default(),
+        );
+        let at = |x: usize| out[(100 * width + x) * 3 + 1];
+        (at(150) - at(149), at(20))
+    };
+    let (soft, normal, crisp) = (step(-80.0), step(0.0), step(80.0));
+    assert!(soft.0 < normal.0 && normal.0 < crisp.0);
+    assert!((soft.1 - normal.1).abs() < 0.003 && (crisp.1 - normal.1).abs() < 0.003);
+}
+
+/// Made at half size, a photo must look like the full one made smaller.
+#[test]
+fn a_preview_predicts_the_export() {
+    let (width, height) = (1800, 1200);
+    let scene: Vec<f32> = (0..width * height)
+        .flat_map(|n| {
+            let (x, y) = ((n % width) as f32, (n / width) as f32);
+            let grey = 0.4 + 0.3 * (x / 140.0).sin() * (y / 110.0).cos();
+            [grey, grey * 0.8, grey * 0.6].map(|value| value.powf(2.2))
+        })
+        .collect();
+    let halved = |values: &[f32]| -> Vec<f32> {
+        (0..width / 2 * height / 2)
+            .flat_map(|n| {
+                let (x, y) = (n % (width / 2) * 2, n / (width / 2) * 2);
+                [0, 1, 2].map(|channel| {
+                    [(0, 0), (1, 0), (0, 1), (1, 1)]
+                        .map(|(right, down)| values[((y + down) * width + x + right) * 3 + channel])
+                        .iter()
+                        .sum::<f32>()
+                        / 4.0
+                })
+            })
+            .collect()
+    };
+    let tone = ToneSettings {
+        shadows: 60.0,
+        highlights: -60.0,
+        clarity: 30.0,
+        texture: 30.0,
+        dehaze: 20.0,
+        ..Default::default()
+    };
+    let look = LookSettings::default();
+    let export = halved(&develop(
+        Stage::Finished,
+        width,
+        height,
+        &scene,
+        &tone,
+        &look,
+    ));
+    let preview = develop(
+        Stage::Finished,
+        width / 2,
+        height / 2,
+        &halved(&scene),
+        &tone,
+        &look,
+    );
+    for (export, preview) in export.iter().zip(&preview) {
+        assert!(
+            (export - preview).abs() < 0.03,
+            "{export} against {preview}"
+        );
+    }
+}
+
+#[test]
+fn a_photo_too_large_for_the_card_is_an_error_not_a_crash() {
+    let (gpu, engine) = &*CARD;
+    let pixels = gpu.upload("photo", &[0.5; SIZE * SIZE * 3]);
+    let huge = Photo {
+        width: 60_000,
+        height: 60_000,
+        pixels: pixels.clone(),
+    };
+    let edits = EditState::default();
+    assert!(
+        engine
+            .develop(gpu, &huge, &edits.tone, &edits.look)
+            .is_err()
+    );
+    // And the card is still good for the next one.
+    let small = Photo {
+        width: SIZE as u32,
+        height: SIZE as u32,
+        pixels,
+    };
+    let developed = engine
+        .develop(gpu, &small, &edits.tone, &edits.look)
+        .unwrap();
+    assert!(gpu.read(&developed.pixels).unwrap()[0] > 0.3);
+}

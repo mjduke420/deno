@@ -23,5 +23,6 @@ Per photo, as NumPy `.npy` files (height, width, 3):
 | `edited_small.npy`, `edited_full.npy` | finished, every adjustment in use, 8-bit sRGB |
 | `stages/NN_name.npy` | what each engine stage returned on the way to `edited_small`, float32 |
 | `sliders/name-low.npy`, `-high.npy`, `.json` | one control at a time (4 photos), 8-bit sRGB |
+| `sliders_no_detail/` | the same with sharpening and colour noise reduction off |
 
 `*_small` renders start from `decode_small.npy` and have no lens profile applied; `*_full` ones do.

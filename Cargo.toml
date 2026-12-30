@@ -18,6 +18,7 @@ bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
 # The version egui 0.38 uses, so that the window can draw what the engine rendered.
 wgpu = "30"
 deno-gpu = { path = "crates/deno-gpu" }
+deno-core = { path = "crates/deno-core" }
 deno-raw = { path = "crates/deno-raw" }
 deno-reference = { path = "crates/deno-reference" }
 
