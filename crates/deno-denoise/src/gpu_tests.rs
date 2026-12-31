@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use deno_gpu::Gpu;
 
-use crate::weights::encode;
+use crate::weights::{Model, encode, encode_model};
 use crate::{Denoiser, Noise, Packed, Tiling};
 
 /// One card for all tests, as in the application.
@@ -14,6 +14,11 @@ static CARD: LazyLock<(Gpu, Denoiser)> = LazyLock::new(|| {
     let denoiser = Denoiser::with_default_weights(&gpu).unwrap();
     (gpu, denoiser)
 });
+
+/// BGPP with the heads of a briefly trained network, shaken (see the lab's
+/// `export_bgpp_reference.py`), so that it does more than nothing.
+static BGPP: LazyLock<Denoiser> =
+    LazyLock::new(|| Denoiser::new(&CARD.0, include_bytes!("../tests/data/bgpp.weights")).unwrap());
 
 /// What the exporter wrote: a made up noisy image and what PyTorch made of it.
 struct Reference {
@@ -85,8 +90,8 @@ fn worst(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// The largest difference from PyTorch, and the largest change PyTorch made.
-fn against(bytes: &[u8]) -> (f32, f32) {
-    let (gpu, denoiser) = &*CARD;
+fn against(denoiser: &Denoiser, bytes: &[u8]) -> (f32, f32) {
+    let gpu = &CARD.0;
     let reference = reference(bytes);
     let photo = Packed {
         values: &reference.input,
@@ -105,7 +110,7 @@ fn against(bytes: &[u8]) -> (f32, f32) {
 
 #[test]
 fn matches_pytorch() {
-    let (difference, change) = against(include_bytes!("../tests/data/bgp_reference.bin"));
+    let (difference, change) = against(&CARD.1, include_bytes!("../tests/data/bgp_reference.bin"));
     assert!(change > 50.0);
     assert!(difference < 0.05, "{difference}");
 }
@@ -113,9 +118,57 @@ fn matches_pytorch() {
 /// Tiles, overlaps, weights and the mirrored border all as the lab's `denoise_full`.
 #[test]
 fn tiles_as_the_lab_does() {
-    let (difference, change) = against(include_bytes!("../tests/data/bgp_tiled_reference.bin"));
+    let (difference, change) = against(
+        &CARD.1,
+        include_bytes!("../tests/data/bgp_tiled_reference.bin"),
+    );
     assert!(change > 50.0);
     assert!(difference < 0.05, "{difference}");
+}
+
+#[test]
+fn bgpp_matches_pytorch() {
+    let (difference, change) = against(&BGPP, include_bytes!("../tests/data/bgpp_reference.bin"));
+    assert!(change > 50.0);
+    assert!(difference < 0.05, "{difference}");
+}
+
+#[test]
+fn bgpp_tiles_as_the_lab_does() {
+    let bytes = include_bytes!("../tests/data/bgpp_tiled_reference.bin");
+    let (difference, change) = against(&BGPP, bytes);
+    // These heads change this image only a little, so the bound is tighter.
+    assert!(change > 1.0);
+    assert!(difference < 0.02, "{difference}");
+}
+
+/// An untrained BGPP: its heads are zero, so the pilot is the photo and every Wiener gain is
+/// all but 1.
+#[test]
+fn untrained_bgpp_changes_next_to_nothing() {
+    let (gpu, _) = &*CARD;
+    let weights = encode_model(Model::Bgpp { win: 9 }, 5, &[8, 16], |name, _| {
+        if name.contains("head") { 0.0 } else { 0.01 }
+    });
+    let denoiser = Denoiser::new(gpu, &weights).unwrap();
+    let (width, height) = (100, 70);
+    let input = scene(width, height);
+    let photo = Packed {
+        values: &input,
+        width,
+        height,
+    };
+    let tiling = Tiling {
+        tile: 64,
+        overlap: 8,
+        border: 32,
+    };
+    let output = denoiser
+        .denoise_with(gpu, photo, NOISE, BALANCE, tiling)
+        .unwrap();
+    // The gains stop at 1 - 1e-4, and the bands reach a few thousand DN.
+    let difference = worst(&output, &input);
+    assert!(difference < 1.0, "{difference}");
 }
 
 /// A made up photo: gradients, edges and noise, from a fixed seed.
@@ -260,7 +313,19 @@ fn bad_input_is_an_error() {
 #[test]
 #[ignore]
 fn time_24_megapixels() {
-    let (gpu, denoiser) = &*CARD;
+    time(&CARD.1, "bgp");
+}
+
+/// The same with BGPP.
+#[test]
+#[ignore]
+fn time_24_megapixels_bgpp() {
+    time(&BGPP, "bgpp");
+}
+
+fn time(denoiser: &Denoiser, model: &str) {
+    let gpu = &CARD.0;
+    println!("{model}");
     let (width, height) = (3000, 2000);
     let input = scene(width, height);
     for run in 0..3 {

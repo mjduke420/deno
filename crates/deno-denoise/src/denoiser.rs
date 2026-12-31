@@ -3,7 +3,7 @@ use wgpu::Buffer;
 
 use crate::Error;
 use crate::tiling::{Span, Tiling};
-use crate::weights::{GAINS, INPUTS, Model, Weights};
+use crate::weights::{GAINS, INPUTS, Model, PILOT, Weights};
 
 /// The sensor's noise: its variance is `a * x + b` for a value `x`, per channel R, G1, G2, B.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -15,8 +15,8 @@ pub struct Noise {
 /// The network, on the card.
 pub struct Denoiser {
     layers: [Kernel; 4],
-    pyramid: [Kernel; 4],
-    tile: [Kernel; 3],
+    pyramid: [Kernel; 7],
+    tile: [Kernel; 4],
     weights: Weights,
     values: Buffer,
 }
@@ -43,7 +43,8 @@ struct LayerSettings {
 struct LevelSettings {
     width: u32,
     height: u32,
-    pad: [u32; 2],
+    win: u32,
+    pad: u32,
 }
 
 /// Mirrors `Tile` in tile.wgsl.
@@ -77,6 +78,9 @@ enum Step {
     Band,
     Coefficients,
     Rebuild,
+    Pair,
+    Across,
+    Wiener,
 }
 
 const LEAKY: u32 = 1;
@@ -96,6 +100,7 @@ struct Planned {
 enum Which {
     Layer(Layer),
     Step(Step),
+    Pilot,
 }
 
 /// The buffers and passes for one size of tile.
@@ -105,6 +110,18 @@ struct Network {
     inputs: Buffer,
     colour: Buffer,
     passes: Vec<Planned>,
+}
+
+/// BGPP's buffers for one size of tile, on top of BGP's.
+struct Wiener {
+    /// Side of the window that measures the noise against the pilot.
+    win: u32,
+    /// The pilot's colour image, cut into bands as the photo's is.
+    colour: Vec<Buffer>,
+    /// The coefficients of the pilot's band, one band at a time.
+    coefficients: Buffer,
+    /// The squared differences from the pilot summed along rows of windows.
+    sums: Buffer,
 }
 
 /// A photo in packed Bayer: four channels R, G1, G2, B one after the other, `width` by
@@ -120,17 +137,23 @@ impl Denoiser {
     /// Reads the weights and puts them on the card, once.
     pub fn new(gpu: &Gpu, weights: &[u8]) -> Result<Self, Error> {
         let weights = Weights::parse(weights)?;
-        if let Model::Bgpp { win } = weights.model {
-            return Err(Error::Weights(format!(
-                "\"bgpp\" (win {win}) cannot run on the card yet"
-            )));
-        }
         let layers = ["conv3", "pointwise", "upsample", "pool"];
-        let steps = ["down", "band", "coefficients", "rebuild"];
+        let steps = [
+            "down",
+            "band",
+            "coefficients",
+            "rebuild",
+            "pair",
+            "across",
+            "wiener",
+        ];
         Ok(Self {
             layers: gpu.kernels(include_str!("layers.wgsl"), layers)?,
             pyramid: gpu.kernels(include_str!("pyramid.wgsl"), steps)?,
-            tile: gpu.kernels(include_str!("tile.wgsl"), ["prepare", "blend", "divide"])?,
+            tile: gpu.kernels(
+                include_str!("tile.wgsl"),
+                ["prepare", "blend", "divide", "pilot"],
+            )?,
             values: gpu.checked(|| gpu.upload("denoise weights", &weights.values))?,
             weights,
         })
@@ -203,7 +226,8 @@ impl Denoiser {
             let source = gpu.upload("noisy", photo.values);
             let total = gpu.numbers("denoised", width * height * 4);
             let weight = gpu.numbers("tile weights", width * height);
-            let network = self.network(gpu, base.size[0], base.size[1]);
+            let photo_settings = gpu.uniform("photo", &base);
+            let network = self.network(gpu, base.size[0], base.size[1], &photo_settings);
             for row in &rows {
                 for column in &columns {
                     let settings = TileSettings {
@@ -243,11 +267,7 @@ impl Denoiser {
             }
             gpu.run(&[Pass {
                 kernel: &self.tile[2],
-                buffers: vec![
-                    (0, gpu.uniform("photo", &base)),
-                    (4, total.clone()),
-                    (5, weight),
-                ],
+                buffers: vec![(0, photo_settings), (4, total.clone()), (5, weight)],
                 width: width as u32,
                 height: height as u32,
             }]);
@@ -259,6 +279,7 @@ impl Denoiser {
         let kernel = match planned.kernel {
             Which::Layer(layer) => &self.layers[layer as usize],
             Which::Step(step) => &self.pyramid[step as usize],
+            Which::Pilot => &self.tile[3],
         };
         Pass {
             kernel,
@@ -269,7 +290,7 @@ impl Denoiser {
     }
 
     /// Buffers and passes for tiles of `width` by `height`, whole levels.
-    fn network(&self, gpu: &Gpu, width: u32, height: u32) -> Network {
+    fn network(&self, gpu: &Gpu, width: u32, height: u32, tile: &Buffer) -> Network {
         let weights = &self.weights;
         let widths = &weights.widths;
         let steps = widths.len();
@@ -294,10 +315,6 @@ impl Denoiser {
         let extra: Vec<_> = (steps..levels)
             .map(|k| make("pooled features", coarsest, k))
             .collect();
-        let colour: Vec<_> = (0..=levels).map(|k| make("colour", 4, k)).collect();
-        let gains = make("gains", GAINS, 0);
-        let windows = gpu.numbers("windows", 64 * (width as usize + 3) * (height as usize + 3));
-
         let mut passes = Vec::new();
         let at = |scale: usize| (width >> scale, height >> scale);
         let layer = |passes: &mut Vec<Planned>,
@@ -407,8 +424,46 @@ impl Denoiser {
             );
             features.push(&extra[n]);
         }
+        let colour = self.pyramid(gpu, (width, height), &features, tile, &mut passes);
+        Network {
+            width,
+            height,
+            inputs,
+            colour,
+            passes,
+        }
+    }
 
-        // The pyramid of the colour image.
+    /// The passes after the U-Net, given its `features` for each band: the colour image cut
+    /// into bands, each shrunk and added back. Gives the buffer that ends up with the result.
+    fn pyramid(
+        &self,
+        gpu: &Gpu,
+        (width, height): (u32, u32),
+        features: &[&Buffer],
+        tile: &Buffer,
+        passes: &mut Vec<Planned>,
+    ) -> Buffer {
+        let levels = self.weights.levels;
+        let at = |scale: usize| (width >> scale, height >> scale);
+        let make = |label: &str, channels: usize, scale: usize| {
+            let (w, h) = at(scale);
+            gpu.numbers(label, channels * w as usize * h as usize)
+        };
+        let colour: Vec<_> = (0..=levels).map(|k| make("colour", 4, k)).collect();
+        let gains = make("gains", GAINS, 0);
+        let windows = (width as usize + 3) * (height as usize + 3);
+        let coefficients = gpu.numbers("windows", GAINS * windows);
+        let wiener = match self.weights.model {
+            Model::Bgp => None,
+            Model::Bgpp { win } => Some(Wiener {
+                win: win as u32,
+                colour: (0..=levels).map(|k| make("pilot", PILOT, k)).collect(),
+                coefficients: gpu.numbers("pilot windows", GAINS * windows),
+                sums: gpu.numbers("noise sums", GAINS * windows),
+            }),
+        };
+        let win = wiener.as_ref().map_or(0, |wiener| wiener.win);
         let level = |k: usize| {
             let (w, h) = at(k);
             gpu.uniform(
@@ -416,71 +471,128 @@ impl Denoiser {
                 &LevelSettings {
                     width: w,
                     height: h,
-                    pad: [0; 2],
+                    win,
+                    pad: 0,
                 },
             )
         };
-        let step = |kind, k: usize, buffers: Vec<(u32, &Buffer)>, size: (u32, u32)| Planned {
+        // `rows` counts every channel the pass covers.
+        let step = |kind, k: usize, buffers: Vec<(u32, &Buffer)>, (columns, rows)| Planned {
             kernel: Which::Step(kind),
             buffers: std::iter::once((0, level(k)))
                 .chain(buffers.into_iter().map(|(n, b)| (n, b.clone())))
                 .collect(),
-            width: size.0,
-            height: size.1 * 4,
+            width: columns,
+            height: rows,
         };
-        for k in 0..levels {
-            passes.push(step(
-                Step::Down,
-                k + 1,
-                vec![(1, &colour[k]), (3, &colour[k + 1])],
-                at(k + 1),
+        if let Some(wiener) = &wiener {
+            let settings = LayerSettings {
+                first_inputs: self.weights.widths[0] as u32,
+                outputs: PILOT as u32,
+                ..Default::default()
+            };
+            passes.push(self.layer(
+                gpu,
+                (Layer::Pointwise, &gains),
+                (width, height),
+                (features[0], None),
+                "pilot_head",
+                settings,
             ));
+            passes.push(Planned {
+                kernel: Which::Pilot,
+                buffers: vec![
+                    (0, tile.clone()),
+                    (3, colour[0].clone()),
+                    (6, gains.clone()),
+                    (7, wiener.colour[0].clone()),
+                ],
+                width,
+                height,
+            });
         }
-        for k in 0..levels {
-            passes.push(step(
-                Step::Band,
-                k,
-                vec![(2, &colour[k + 1]), (3, &colour[k])],
-                at(k),
-            ));
+        // The pyramid of the colour image, and of the pilot's.
+        let images = std::iter::once(&colour).chain(wiener.as_ref().map(|w| &w.colour));
+        for image in images {
+            for k in 0..levels {
+                let (w, h) = at(k + 1);
+                let buffers = vec![(1, &image[k]), (3, &image[k + 1])];
+                passes.push(step(Step::Down, k + 1, buffers, (w, h * 4)));
+            }
+            for k in 0..levels {
+                let (w, h) = at(k);
+                let buffers = vec![(2, &image[k + 1]), (3, &image[k])];
+                passes.push(step(Step::Band, k, buffers, (w, h * 4)));
+            }
         }
         // Each band shrunk, coarsest first, and added back.
         for k in (0..levels).rev() {
             let head = LayerSettings {
-                first_inputs: weights.head_width(k) as u32,
+                first_inputs: self.weights.head_width(k) as u32,
                 outputs: GAINS as u32,
-                activation: SIGMOID,
+                // BGPP's heads give logits to add to the Wiener gains.
+                activation: if wiener.is_some() { 0 } else { SIGMOID },
                 ..Default::default()
             };
-            layer(
-                &mut passes,
-                (Layer::Pointwise, &gains),
-                k,
-                (features[k], None),
-                &format!("heads.{k}"),
-                head,
-            );
+            let name = format!("heads.{k}");
             let (w, h) = at(k);
-            passes.push(step(
-                Step::Coefficients,
-                k,
-                vec![(1, &colour[k]), (2, &gains), (3, &windows)],
-                (w + 3, h + 3),
+            let features = (features[k], None);
+            passes.push(self.layer(
+                gpu,
+                (Layer::Pointwise, &gains),
+                (w, h),
+                features,
+                &name,
+                head,
             ));
+            let (columns, rows) = (w + 3, h + 3);
+            match &wiener {
+                None => passes.push(step(
+                    Step::Coefficients,
+                    k,
+                    vec![(1, &colour[k]), (2, &gains), (3, &coefficients)],
+                    (columns, rows * 4),
+                )),
+                Some(wiener) => {
+                    let pilot = &wiener.coefficients;
+                    passes.push(step(
+                        Step::Pair,
+                        k,
+                        vec![
+                            (1, &colour[k]),
+                            (2, &wiener.colour[k]),
+                            (3, &coefficients),
+                            (4, pilot),
+                        ],
+                        (columns, rows * 4),
+                    ));
+                    passes.push(step(
+                        Step::Across,
+                        k,
+                        vec![(1, &coefficients), (2, pilot), (3, &wiener.sums)],
+                        (columns, rows * GAINS as u32),
+                    ));
+                    passes.push(step(
+                        Step::Wiener,
+                        k,
+                        vec![
+                            (1, &wiener.sums),
+                            (2, pilot),
+                            (3, &coefficients),
+                            (5, &gains),
+                        ],
+                        (columns, rows * GAINS as u32),
+                    ));
+                }
+            }
             passes.push(step(
                 Step::Rebuild,
                 k,
-                vec![(1, &windows), (2, &colour[k + 1]), (3, &colour[k])],
-                (w, h),
+                vec![(1, &coefficients), (2, &colour[k + 1]), (3, &colour[k])],
+                (w, h * 4),
             ));
         }
-        Network {
-            width,
-            height,
-            inputs,
-            colour: colour[0].clone(),
-            passes,
-        }
+        colour[0].clone()
     }
 
     /// A layer of the U-Net at `size`, reading `inputs` and writing `result`.

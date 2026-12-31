@@ -21,6 +21,12 @@ struct Tile {
 // The result so far, weighted, and the weights.
 @group(0) @binding(4) var<storage, read_write> total: array<f32>;
 @group(0) @binding(5) var<storage, read_write> weight: array<f32>;
+// For BGPP: what the pilot head said, and the pilot's colour image made from it.
+@group(0) @binding(6) var<storage, read> head: array<f32>;
+@group(0) @binding(7) var<storage, read_write> rough: array<f32>;
+
+// 1 4 6 4 1, over 16, as in pyramid.wgsl.
+const BLUR = array(0.0625, 0.25, 0.375, 0.25, 0.0625);
 
 // Luma, two chroma and the difference of the greens: orthonormal, so its inverse is its
 // transpose.
@@ -67,6 +73,42 @@ fn prepare(@builtin(global_invocation_id) id: vec3<u32>) {
         colour[c * area + to] = y[c];
     }
     inputs[4u * area + to] = log(a.x) / 4.0;
+}
+
+// The colour image at a pixel of the tile; past its edges the nearest pixel repeats.
+fn colour_at(x: i32, y: i32) -> vec4<f32> {
+    let at = u32(clamp(y, 0, i32(tile.size.y) - 1)) * tile.size.x
+        + u32(clamp(x, 0, i32(tile.size.x) - 1));
+    let area = pixels(tile.size);
+    return vec4(colour[at], colour[at + area], colour[at + 2u * area], colour[at + 3u * area]);
+}
+
+// BGPP's pilot, a rough clean photo: the photo plus the pilot head times 4 times the noise there,
+// as the noise model gives it for the photo blurred. Written as a colour image, as `prepare`
+// writes the photo. Runs before the pyramid cuts `colour` into bands.
+@compute @workgroup_size(8, 8)
+fn pilot(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= tile.size) { return; }
+    let x = i32(id.x);
+    let y = i32(id.y);
+    var blurred = vec4(0.0);
+    for (var i = 0; i < 5; i++) {
+        var across = vec4(0.0);
+        for (var j = 0; j < 5; j++) {
+            across += BLUR[j] * colour_at(x + j - 2, y + i - 2);
+        }
+        blurred += BLUR[i] * across;
+    }
+    // The blur and the colour transform commute, so the photo comes back after the blur.
+    let photo = blurred * COLOUR / tile.balance;
+    let sigma = sqrt(max(tile.a * max(photo, vec4(0.0)) + tile.b, vec4(1e-6)));
+    let area = pixels(tile.size);
+    let at = id.y * tile.size.x + id.x;
+    let nudge = vec4(head[at], head[at + area], head[at + 2u * area], head[at + 3u * area]);
+    let p = colour_at(x, y) + COLOUR * (nudge * sigma * 4.0 * tile.balance);
+    for (var c = 0u; c < 4u; c++) {
+        rough[c * area + at] = p[c];
+    }
 }
 
 // How much the tile counts at `n` along a side: ramps up and down over the overlap, except

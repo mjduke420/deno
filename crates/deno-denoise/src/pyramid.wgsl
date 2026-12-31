@@ -4,13 +4,17 @@
 struct Level {
     width: u32, // of the level this pass makes
     height: u32,
+    win: u32, // BGPP's noise window
 }
 
 @group(0) @binding(0) var<uniform> level: Level;
 @group(0) @binding(1) var<storage, read> source: array<f32>;
-// The coarser level, or the gains.
+// The coarser level, or the gains, or the pilot's band or its coefficients.
 @group(0) @binding(2) var<storage, read> other: array<f32>;
 @group(0) @binding(3) var<storage, read_write> result: array<f32>;
+// For BGPP: the pilot's coefficients, and the logits the heads add to the Wiener gains.
+@group(0) @binding(4) var<storage, read_write> spare: array<f32>;
+@group(0) @binding(5) var<storage, read> nudges: array<f32>;
 
 // 1 4 6 4 1, over 16.
 const BLUR = array(0.0625, 0.25, 0.375, 0.25, 0.0625);
@@ -83,43 +87,135 @@ fn reflect(n: i32, size: u32) -> u32 {
     return u32(last - abs(last - abs(n)));
 }
 
-// The 16 DCT coefficients of every 4x4 window of the band `source`, the window at (p, q)
-// covering pixels p - 3 .. p, each times its gain. The gains are those of the window's first
-// pixel, the nearest one for windows past the right or bottom edge.
-@compute @workgroup_size(8, 8)
-fn coefficients(@builtin(global_invocation_id) id: vec3<u32>) {
+// A pixel of the band, from `source`, or from `other` for the pilot's band.
+fn band_value(pilot: bool, at: u32) -> f32 {
+    if pilot { return other[at]; }
+    return source[at];
+}
+
+// The 16 DCT coefficients (u * 4 + v) of the 4x4 window at (p, q) of channel `c`, which covers
+// pixels p - 3 .. p of the band.
+fn window(pilot: bool, c: u32, p: u32, q: u32) -> array<f32, 16> {
     let w = level.width;
     let h = level.height;
-    let windows = vec2(w + 3u, h + 3u);
-    if id.x >= windows.x || id.y >= windows.y * 4u { return; }
-    let c = id.y / windows.y;
-    let p = id.y % windows.y;
-    let q = id.x;
     // Along each row first, then down the columns.
     var rows: array<f32, 16>; // i * 4 + v
     for (var i = 0u; i < 4u; i++) {
         let y = reflect(i32(p + i) - 3, h);
         var pixels: array<f32, 4>;
         for (var j = 0u; j < 4u; j++) {
-            pixels[j] = source[(c * h + y) * w + reflect(i32(q + j) - 3, w)];
+            pixels[j] = band_value(pilot, (c * h + y) * w + reflect(i32(q + j) - 3, w));
         }
         for (var v = 0u; v < 4u; v++) {
             rows[i * 4u + v] = DCT[v * 4u] * pixels[0] + DCT[v * 4u + 1u] * pixels[1]
                 + DCT[v * 4u + 2u] * pixels[2] + DCT[v * 4u + 3u] * pixels[3];
         }
     }
-    let gain_at = min(p, h - 1u) * w + min(q, w - 1u);
-    let area = windows.x * windows.y;
+    var coefficients: array<f32, 16>;
     for (var u = 0u; u < 4u; u++) {
         for (var v = 0u; v < 4u; v++) {
-            let k = u * 4u + v;
-            let coefficient = DCT[u * 4u] * rows[v] + DCT[u * 4u + 1u] * rows[4u + v]
+            coefficients[u * 4u + v] = DCT[u * 4u] * rows[v] + DCT[u * 4u + 1u] * rows[4u + v]
                 + DCT[u * 4u + 2u] * rows[8u + v] + DCT[u * 4u + 3u] * rows[12u + v];
-            let channel = c * 16u + k;
-            let gain = other[channel * w * h + gain_at];
-            result[channel * area + p * windows.x + q] = coefficient * gain;
         }
     }
+    return coefficients;
+}
+
+// Windows along each side, one per position, as many as pixels plus three.
+fn windows() -> vec2<u32> {
+    return vec2(level.width + 3u, level.height + 3u);
+}
+
+// Where the gain of the window at (p, q) is: at its first pixel, the nearest one for windows
+// past the right or bottom edge.
+fn gain_at(p: u32, q: u32) -> u32 {
+    return min(p, level.height - 1u) * level.width + min(q, level.width - 1u);
+}
+
+// The coefficients of every window of the band `source`, each times its gain from `other`.
+@compute @workgroup_size(8, 8)
+fn coefficients(@builtin(global_invocation_id) id: vec3<u32>) {
+    let w = level.width;
+    let h = level.height;
+    let windows = windows();
+    if id.x >= windows.x || id.y >= windows.y * 4u { return; }
+    let c = id.y / windows.y;
+    let p = id.y % windows.y;
+    let q = id.x;
+    var coefficients = window(false, c, p, q);
+    let area = windows.x * windows.y;
+    for (var k = 0u; k < 16u; k++) {
+        let channel = c * 16u + k;
+        let gain = other[channel * w * h + gain_at(p, q)];
+        result[channel * area + p * windows.x + q] = coefficients[k] * gain;
+    }
+}
+
+// BGPP, first step: the coefficients of every window of the band `source` to `result`, and of
+// the pilot's band `other` to `spare`.
+@compute @workgroup_size(8, 8)
+fn pair(@builtin(global_invocation_id) id: vec3<u32>) {
+    let windows = windows();
+    if id.x >= windows.x || id.y >= windows.y * 4u { return; }
+    let c = id.y / windows.y;
+    let p = id.y % windows.y;
+    let q = id.x;
+    var noisy = window(false, c, p, q);
+    var rough = window(true, c, p, q);
+    let area = windows.x * windows.y;
+    for (var k = 0u; k < 16u; k++) {
+        let at = (c * 16u + k) * area + p * windows.x + q;
+        result[at] = noisy[k];
+        spare[at] = rough[k];
+    }
+}
+
+// The windows from `n - win / 2` to `n + win / 2` that exist, of `count`.
+fn reach(n: u32, count: u32) -> vec2<u32> {
+    let half = level.win / 2u;
+    return vec2(max(n, half) - half, min(n + half, count - 1u));
+}
+
+// BGPP, second step: along each row of windows, the sum of (noisy - pilot)^2 over the window
+// of `win` around each coefficient. `source` and `other` are the noisy and pilot coefficients.
+@compute @workgroup_size(8, 8)
+fn across(@builtin(global_invocation_id) id: vec3<u32>) {
+    let windows = windows();
+    if id.x >= windows.x || id.y >= windows.y * 64u { return; }
+    let row = id.y * windows.x;
+    let span = reach(id.x, windows.x);
+    var sum = 0.0;
+    for (var q = span.x; q <= span.y; q++) {
+        let d = source[row + q] - other[row + q];
+        sum += d * d;
+    }
+    result[row + id.x] = sum;
+}
+
+// BGPP, last step: down each column, the mean of those sums is the noise power v seen against
+// the pilot. The Wiener gain p^2 / (p^2 + v), nudged by the head's logit, shrinks the noisy
+// coefficient in `result` in place. `source` is the sums along the rows, `other` the pilot's
+// coefficients.
+@compute @workgroup_size(8, 8)
+fn wiener(@builtin(global_invocation_id) id: vec3<u32>) {
+    let windows = windows();
+    if id.x >= windows.x || id.y >= windows.y * 64u { return; }
+    let channel = id.y / windows.y;
+    let p = id.y % windows.y;
+    let q = id.x;
+    let rows = reach(p, windows.y);
+    let columns = reach(q, windows.x);
+    var sum = 0.0;
+    for (var r = rows.x; r <= rows.y; r++) {
+        sum += source[(channel * windows.y + r) * windows.x + q];
+    }
+    let v = sum / f32((rows.y - rows.x + 1u) * (columns.y - columns.x + 1u));
+    let at = id.y * windows.x + q;
+    let power = other[at] * other[at];
+    let gain = clamp(power / (power + v + 1e-6), 1e-4, 1.0 - 1e-4);
+    // sigmoid(logit(gain) + nudge), without the logit.
+    let nudge = nudges[channel * level.width * level.height + gain_at(p, q)];
+    result[at] *= gain / (gain + (1.0 - gain) * exp(-nudge));
 }
 
 // The band back from its shrunk coefficients, the average of the 16 windows over each pixel,
