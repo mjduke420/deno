@@ -5,6 +5,9 @@
 //! step of the U-Net, and where each tensor starts (in numbers from the start of the data) with
 //! its shape as PyTorch has it: out, in, kh, kw for a convolution and in, out, kh, kw for a
 //! transposed one. Anything unexpected is an error, so a file for another network is never run.
+//!
+//! `model` says which network it is: "bgp", or "bgpp", which also has a pilot head and gives
+//! `win`, the side of the window that measures the noise against the pilot.
 
 use std::collections::BTreeMap;
 
@@ -17,6 +20,10 @@ const MAGIC: &[u8; 4] = b"BGPW";
 pub const GAINS: usize = 64;
 /// Channels the network sees: four stabilised colours and the noise level.
 pub const INPUTS: usize = 5;
+/// Channels of the pilot: the four colours of the photo.
+pub const PILOT: usize = 4;
+/// The largest noise window a file may ask for.
+const WIDEST: usize = 31;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +34,18 @@ struct Header {
     widths: Vec<usize>,
     slope: f32,
     tensors: BTreeMap<String, Tensor>,
+    win: Option<usize>,
+}
+
+/// Which network a file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Model {
+    /// Each head gives the gains straight away.
+    Bgp,
+    /// A pilot head makes a rough clean photo. The gains are those of a Wiener filter, from the
+    /// noise seen against the pilot in a window of `win` by `win`, and each head only nudges
+    /// them.
+    Bgpp { win: usize },
 }
 
 #[derive(Deserialize)]
@@ -39,6 +58,7 @@ struct Tensor {
 /// A trained network, checked and ready to go to the card.
 #[derive(Debug)]
 pub struct Weights {
+    pub model: Model,
     /// Bands of the Laplacian pyramid.
     pub levels: usize,
     /// Channels at each scale of the U-Net, finest first.
@@ -86,12 +106,7 @@ impl Weights {
                 header.format
             )));
         }
-        if header.model != "bgp" {
-            return Err(bad(format!(
-                "model \"{}\" is not known, only \"bgp\"",
-                header.model
-            )));
-        }
+        let model = model(&header)?;
         let widths = &header.widths;
         if widths.is_empty() || widths.contains(&0) {
             return Err(bad("widths must be one or more numbers above 0"));
@@ -106,7 +121,7 @@ impl Weights {
         if !header.slope.is_finite() {
             return Err(bad("the slope is not a number"));
         }
-        let expected = expected_tensors(header.levels, widths);
+        let expected = expected_tensors(model, header.levels, widths);
         let mut offsets = BTreeMap::new();
         let mut used = 0;
         for (name, shape) in &expected {
@@ -144,6 +159,7 @@ impl Weights {
             return Err(bad("some weights are not numbers"));
         }
         Ok(Self {
+            model,
             levels: header.levels,
             widths: header.widths,
             slope: header.slope,
@@ -163,8 +179,28 @@ impl Weights {
     }
 }
 
+/// The model the header names, with its window.
+fn model(header: &Header) -> Result<Model, Error> {
+    match (header.model.as_str(), header.win) {
+        ("bgp", None) => Ok(Model::Bgp),
+        ("bgp", Some(_)) => Err(bad("a \"bgp\" file has no win")),
+        ("bgpp", Some(win)) if win % 2 == 1 && win <= WIDEST => Ok(Model::Bgpp { win }),
+        ("bgpp", Some(win)) => Err(bad(format!(
+            "win {win} is not an odd number from 1 to {WIDEST}"
+        ))),
+        ("bgpp", None) => Err(bad("a \"bgpp\" file must give win")),
+        (other, _) => Err(bad(format!(
+            "model \"{other}\" is not known, only \"bgp\" and \"bgpp\""
+        ))),
+    }
+}
+
 /// Every tensor the network has, with its shape.
-pub fn expected_tensors(levels: usize, widths: &[usize]) -> Vec<(String, Vec<usize>)> {
+pub fn expected_tensors(
+    model: Model,
+    levels: usize,
+    widths: &[usize],
+) -> Vec<(String, Vec<usize>)> {
     let conv = |out: usize, inputs: usize, size: usize| vec![out, inputs, size, size];
     let mut tensors = Vec::new();
     let mut block = |prefix: String, inputs: usize, out: usize| {
@@ -195,15 +231,30 @@ pub fn expected_tensors(levels: usize, widths: &[usize]) -> Vec<(String, Vec<usi
         tensors.push((format!("heads.{level}.weight"), conv(GAINS, width, 1)));
         tensors.push((format!("heads.{level}.bias"), vec![GAINS]));
     }
+    if let Model::Bgpp { .. } = model {
+        tensors.push(("pilot_head.weight".into(), conv(PILOT, widths[0], 1)));
+        tensors.push(("pilot_head.bias".into(), vec![PILOT]));
+    }
     tensors
 }
 
 /// A weights file as the exporter writes it, from tensors made by `value(name, index)`.
 #[cfg(test)]
 pub fn encode(levels: usize, widths: &[usize], value: impl Fn(&str, usize) -> f32) -> Vec<u8> {
+    encode_model(Model::Bgp, levels, widths, value)
+}
+
+/// As `encode`, for either model.
+#[cfg(test)]
+pub fn encode_model(
+    model: Model,
+    levels: usize,
+    widths: &[usize],
+    value: impl Fn(&str, usize) -> f32,
+) -> Vec<u8> {
     let mut tensors = serde_json::Map::new();
     let mut data = Vec::new();
-    for (name, shape) in expected_tensors(levels, widths) {
+    for (name, shape) in expected_tensors(model, levels, widths) {
         let count: usize = shape.iter().product();
         tensors.insert(
             name.clone(),
@@ -211,10 +262,14 @@ pub fn encode(levels: usize, widths: &[usize], value: impl Fn(&str, usize) -> f3
         );
         data.extend((0..count).map(|n| value(&name, n)));
     }
-    let header = serde_json::json!({
+    let mut header = serde_json::json!({
         "format": 1, "model": "bgp", "levels": levels, "widths": widths, "slope": 0.1,
         "tensors": tensors,
     });
+    if let Model::Bgpp { win } = model {
+        header["model"] = "bgpp".into();
+        header["win"] = win.into();
+    }
     let header = serde_json::to_vec(&header).expect("json");
     let mut bytes = MAGIC.to_vec();
     bytes.extend((header.len() as u32).to_le_bytes());
@@ -297,6 +352,39 @@ mod tests {
         assert!(error(&extra).contains("extra is not part"));
         let unknown = edited(|h| h["colour"] = 1.into());
         assert!(error(&unknown).contains("header is not valid"));
+    }
+
+    #[test]
+    fn the_header_picks_the_model() {
+        let weights = Weights::parse(include_bytes!("../tests/data/bgpp.weights")).unwrap();
+        assert_eq!(weights.model, Model::Bgpp { win: 9 });
+        assert_eq!(weights.widths, [32, 64, 96, 128]);
+        assert_eq!(weights.offset("unet.enc.0.0.weight"), 0);
+        let shipped = Weights::parse(crate::DEFAULT_WEIGHTS).unwrap();
+        assert_eq!(shipped.model, Model::Bgp);
+        let small = encode_model(Model::Bgpp { win: 5 }, 3, &[4, 8], |_, _| 0.0);
+        let small = Weights::parse(&small).unwrap();
+        assert_eq!(small.model, Model::Bgpp { win: 5 });
+        let pilot = small.offset("pilot_head.bias") as usize;
+        assert_eq!(pilot + PILOT, small.values.len());
+    }
+
+    #[test]
+    fn the_window_must_fit_the_model() {
+        assert!(error(&edited(|h| h["win"] = 9.into())).contains("has no win"));
+        let bgpp = |win: Option<usize>| {
+            edited(move |h| {
+                h["model"] = "bgpp".into();
+                if let Some(win) = win {
+                    h["win"] = win.into();
+                }
+            })
+        };
+        assert!(error(&bgpp(None)).contains("must give win"));
+        assert!(error(&bgpp(Some(8))).contains("win 8"));
+        assert!(error(&bgpp(Some(33))).contains("win 33"));
+        // A bgp file called bgpp lacks the pilot head.
+        assert!(error(&bgpp(Some(9))).contains("pilot_head.weight is missing"));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use wgpu::Buffer;
 
 use crate::Error;
 use crate::tiling::{Span, Tiling};
-use crate::weights::{GAINS, INPUTS, Weights};
+use crate::weights::{GAINS, INPUTS, Model, Weights};
 
 /// The sensor's noise: its variance is `a * x + b` for a value `x`, per channel R, G1, G2, B.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,6 +120,11 @@ impl Denoiser {
     /// Reads the weights and puts them on the card, once.
     pub fn new(gpu: &Gpu, weights: &[u8]) -> Result<Self, Error> {
         let weights = Weights::parse(weights)?;
+        if let Model::Bgpp { win } = weights.model {
+            return Err(Error::Weights(format!(
+                "\"bgpp\" (win {win}) cannot run on the card yet"
+            )));
+        }
         let layers = ["conv3", "pointwise", "upsample", "pool"];
         let steps = ["down", "band", "coefficients", "rebuild"];
         Ok(Self {
