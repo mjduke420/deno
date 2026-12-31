@@ -138,8 +138,8 @@ fn the_shipped_network_matches_pytorch() {
     let bytes = include_bytes!("../tests/data/shipped_reference.bin");
     let (difference, change) = against(&CARD.1, bytes);
     assert!(change > 50.0);
-    // The shipped network has 6 levels, so the coarsest band of this 192 x 128 image is 3 x 2
-    // pixels and f32 rounding shows most at the image's corner (0.11 DN where it changes 1300;
+    // With 6 levels (an earlier shipped network) the coarsest band of this 192 x 128 image is
+    // 3 x 2 pixels and f32 rounding shows most at the image's corner (0.11 DN where it changes 1300;
     // the mean is under 0.001 DN). Photos are mirrored out 32 pixels first, so their corners
     // are never the network's.
     assert!(difference < 0.2, "{difference}");

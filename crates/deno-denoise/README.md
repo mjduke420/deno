@@ -76,7 +76,8 @@ let clean = denoiser.denoise_packed(&gpu, &packed, width, height, noise, balance
 ## Weights
 
 `weights/denoise.weights` is built into the crate. It is the BGPP network the lab calls
-`bgpp6_v1` (6 levels, session 2, job 006-bgpp6-v1); before it, `bgpp_init_v1` (4 levels). To use a newly trained network, export it with the lab's
+`bgppw_v1` (4 levels, wide: 48, 96, 160, 224 channels, 2.55M numbers, lab job 007-bgppw-v1);
+before it `bgpp6_v1` (6 levels, 32 to 128 channels) and `bgpp_init_v1` (4 levels). To use a newly trained network, export it with the lab's
 `export_weights.py NAME OUT_DIR shipped`, copy `shipped.weights` over `weights/denoise.weights` and
 `shipped_reference.bin` over `tests/data/shipped_reference.bin` (the test that checks the shipped
 network against PyTorch). `tests/data/bgp.weights` is the first BGP network, kept only to test the
@@ -91,8 +92,10 @@ f32. f16 would overflow.
 
 ## Speed and memory
 
-On an RTX 3090 a 24 megapixel photo (3000 x 2000 packed) takes about 1.6 s with the shipped 6
-level network in tiles of 768 (1.15 s for the earlier 4 level one in tiles of 512), measured
+On an RTX 3090 a 24 megapixel photo (3000 x 2000 packed) takes about 1.9 s with the shipped wide
+4 level network in tiles of 512, peaking at 1301 MiB of card memory (tiles of 768: 1.5 s,
+2383 MiB), measured while a training job used the card. The 6 level network took about 1.6 s
+in tiles of 768 (1.15 s for the earlier 4 level one in tiles of 512), measured
 while another program was training on the same card. The whole process peaks at about 2.1 GB of
 card memory with 6 levels (2065 MiB for `examples/tile_check.rs` on a whole photo, as nvidia-smi
 showed it, driver included; tiles of 1024 would take 1.4 s and 2.6 GB; 4 levels in tiles of 512
