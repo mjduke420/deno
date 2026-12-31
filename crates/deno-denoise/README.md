@@ -201,4 +201,10 @@ clean = np.load("out.npy")
 
 A 24 megapixel R8 photo at ISO 800, on an RTX 3090 while a training job used the card: read
 0.26 s, render 0.41 s without denoise, 1.6 to 1.8 s with it, and 0.5 s when the denoised result
-is already kept. The JPEG takes 0.45 s more.
+is already kept. The JPEG takes 0.45 s more. (That was the 4 level network.)
+
+With the 6 level network, the whole `deno-cli export` of a 24 megapixel R8 photo at ISO 102400
+(process start, card set up, read, denoise, render, JPEG), while a training job used the card:
+3.1 to 3.4 s at denoise 1, 2.0 s at another amount once the denoised result is kept in the
+library, and 3.6 s with denoise off (the JPEG of the noisy photo is three times slower to
+encode).
