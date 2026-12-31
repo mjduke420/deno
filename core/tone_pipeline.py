@@ -3,8 +3,11 @@
 Operates on linear-light float32 RGB in [0, 1] (the same convention used across
 `core/`), so it composes cleanly before/after lens correction and denoise.
 
-This module is the reference implementation. `core.preview_renderer` mirrors it on
-the GPU for interactive editing and is held to it by parity tests.
+`ToneSettings` is shared by every engine. New edits are rendered by `core.develop_engine`.
+`apply_tone` is the entry point for the two older ones: `core.tone_engine`, and the legacy
+engine in the rest of this module. Both are kept unchanged so photos edited with them
+still look the way they were left; `core.preview_renderer` mirrors the legacy one on the
+GPU and is held to it by parity tests.
 """
 from __future__ import annotations
 
@@ -27,6 +30,10 @@ HIGHLIGHT_SHADOW_STRENGTH = 0.28
 _CLARITY_RADIUS = 0.02  # local-contrast blur radius, as a fraction of the image's long edge
 _DEHAZE_STRENGTH = 0.6
 
+ENGINE_LEGACY = 1  # global Highlights/Shadows, no base curve
+ENGINE_LOCAL = 2  # core.tone_engine: local Highlights/Shadows, one fixed base curve
+ENGINE_CURRENT = 3  # core.develop_engine: wide gamut, fitted to Lightroom, all the panels
+
 
 @dataclass(frozen=True)
 class ToneSettings:
@@ -45,9 +52,24 @@ class ToneSettings:
     vibrance: float = 0.0  # -100..100, saturation weighted toward muted colours
     saturation: float = 0.0  # -100..100, uniform across all colours
     dehaze: float = 0.0  # -100..100
+    texture: float = 0.0  # -100..100, fine local contrast (current engine only)
+    engine: int = ENGINE_CURRENT  # which tone engine these numbers were chosen with
 
 
-def apply_tone(rgb: np.ndarray, settings: ToneSettings) -> np.ndarray:
+def apply_tone(rgb: np.ndarray, settings: ToneSettings, base_curve: bool = False) -> np.ndarray:
+    """Render `settings` with the older engine they belong to.
+
+    `base_curve` is for scene-linear RAW decodes; already-rendered images such as
+    JPEGs have had theirs. The legacy engine never applied one.
+    """
+    if settings.engine == ENGINE_LEGACY:
+        return _apply_tone_legacy(rgb, settings)
+    from core.tone_engine import apply_tone_current  # deferred: importing torch is slow
+
+    return apply_tone_current(rgb, settings, base_curve)
+
+
+def _apply_tone_legacy(rgb: np.ndarray, settings: ToneSettings) -> np.ndarray:
     img = rgb.astype(np.float32)
 
     # White balance belongs in linear light, before any curve shaping, because it is a

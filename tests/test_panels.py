@@ -10,7 +10,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 from core.lens_correction import LensSettings
-from core.tone_pipeline import ToneSettings
+from core.tone_pipeline import ENGINE_CURRENT, ENGINE_LEGACY, ToneSettings
 from ui.panels.exposure_panel import ExposurePanel
 from ui.panels.lens_panel import LensPanel
 
@@ -166,3 +166,18 @@ def test_loading_a_second_photo_fully_replaces_the_first(qt_app):
     assert loaded.exposure == -1.0
     assert loaded.contrast == 0.0
     assert loaded.shadows == 0.0
+
+
+def test_update_engine_button_only_shows_for_legacy_photos(qt_app):
+    panel = ExposurePanel()
+    panel.set_settings(ToneSettings(exposure=1.0))
+    assert panel.update_engine_button.isHidden()
+    panel.set_settings(ToneSettings(exposure=1.0, engine=ENGINE_LEGACY))
+    assert not panel.update_engine_button.isHidden()
+
+    received = []
+    panel.settings_changed.connect(received.append)
+    panel.update_engine_button.click()
+
+    assert received == [ToneSettings(exposure=1.0, engine=ENGINE_CURRENT)]
+    assert panel.update_engine_button.isHidden()

@@ -10,9 +10,9 @@ on the CPU for every tick (measured at ~2.4s). Two things fix that:
 
 Measured on a 24MP frame (RTX 3090): 2380ms CPU full-res -> 3.8ms GPU proxy.
 
-`core.tone_pipeline` and `core.lens_correction` remain the reference implementations
-and are what export uses; this module mirrors their maths and is covered by parity
-tests against them.
+The current engine is `core.develop_engine`, the same code export runs. Lens correction
+and the legacy tone engine are mirrored here from their reference implementations in
+`core.lens_correction` and `core.tone_pipeline`, and covered by parity tests.
 """
 from __future__ import annotations
 
@@ -25,18 +25,20 @@ from core.lens_correction import (
     LensSettings,
     apply_lens_correction,
 )
+from core.look_settings import LookSettings
 from core.tone_pipeline import (
     _DEHAZE_STRENGTH,
     HIGHLIGHT_SHADOW_STRENGTH,
     _POINT_RANGE,
     _WORKING_GAMMA,
+    ENGINE_LEGACY,
     ToneSettings,
     apply_tone,
     clarity_blur_radius,
     white_balance_gains,
 )
 
-DEFAULT_MAX_DIMENSION = 2048
+DEFAULT_MAX_DIMENSION = 2048  # the least a preview is rendered at; large windows ask for more
 
 
 def _torch():
@@ -61,6 +63,11 @@ class PreviewRenderer:
         self._use_gpu = gpu_available() if use_gpu is None else use_gpu
         self._proxy: np.ndarray | None = None  # CPU copy, always kept
         self._tensor = None  # GPU copy, when available
+        self._full: np.ndarray | None = None  # the source itself, for zooming in
+        self._full_tensor = None  # uploaded the first time it is needed
+        self._pixel_scale = 1.0  # proxy size relative to the source
+        self._base_curve = False
+        self._wide = False  # linear ProPhoto for the current engine, not linear sRGB
 
     @property
     def is_gpu(self) -> bool:
@@ -70,51 +77,119 @@ class PreviewRenderer:
     def has_image(self) -> bool:
         return self._proxy is not None
 
-    def set_image(self, rgb: np.ndarray) -> None:
+    def set_image(self, rgb: np.ndarray, base_curve: bool = False, wide: bool = False) -> None:
         """Install a new source image, uploading its proxy to the GPU once."""
-        self._proxy = _downscale(rgb, self.max_dimension)
+        self._base_curve = base_curve
+        self._wide = wide
+        self._full = rgb
+        self._full_tensor = None
+        self._build_proxy()
+
+    def set_max_dimension(self, long_edge: int) -> bool:
+        """Change how large previews are, rebuilding the current one if it was too small
+        or is now wastefully large. Returns True if it was rebuilt."""
+        self.max_dimension = max(DEFAULT_MAX_DIMENSION, int(long_edge))
+        if self._full is None:
+            return False
+        if max(self._proxy.shape[:2]) == min(self.max_dimension, max(self._full.shape[:2])):
+            return False
+        self._build_proxy()
+        return True
+
+    def _build_proxy(self) -> None:
+        self._proxy = _downscale(self._full, self.max_dimension)
+        self._pixel_scale = max(self._proxy.shape[:2]) / max(self._full.shape[:2])
         self._tensor = None
-        if self._use_gpu:
+        self._upload_proxy()
+
+    def _upload_proxy(self) -> bool:
+        """Make sure the proxy is on the GPU. False if it can't be right now."""
+        if self._use_gpu and self._tensor is None:
             try:
-                torch = _torch()
-                self._tensor = torch.from_numpy(np.ascontiguousarray(self._proxy)).to("cuda")
+                self._tensor = _torch().from_numpy(np.ascontiguousarray(self._proxy)).to("cuda")
             except Exception:
-                # Out of VRAM, driver hiccup, etc. Preview still works on the CPU.
-                self._use_gpu = False
-                self._tensor = None
+                _release_gpu_cache()  # out of VRAM, most likely; the next render tries again
+        return self._tensor is not None
 
     def clear(self) -> None:
         self._proxy = None
         self._tensor = None
+        self._full = None
+        self._full_tensor = None
 
-    def render(self, lens: LensSettings, tone: ToneSettings) -> np.ndarray:
+    def render_full(
+        self, lens: LensSettings, tone: ToneSettings, look: LookSettings = LookSettings()
+    ) -> np.ndarray | None:
+        """Render every source pixel, or None if that can't be done on the GPU."""
+        if self._full is None:
+            raise ValueError("No preview image set")
+        if not self._upload_proxy():
+            return None
+        try:
+            if self._full_tensor is None:
+                self._full_tensor = _torch().from_numpy(np.ascontiguousarray(self._full)).to("cuda")
+            return self._render_gpu(self._full_tensor, lens, tone, 1.0, look)
+        except Exception:
+            # Most likely out of VRAM. The proxy is tiny by comparison and keeps working.
+            self._full_tensor = None
+            _release_gpu_cache()
+            return None
+
+    def render(self, lens: LensSettings, tone: ToneSettings, look: LookSettings = LookSettings()) -> np.ndarray:
         """Return the preview as an 8-bit sRGB array, ready for display."""
         if self._proxy is None:
             raise ValueError("No preview image set")
-        if self._tensor is not None:
+        if self._upload_proxy():
             try:
-                return self._render_gpu(lens, tone)
+                return self._render_gpu(self._tensor, lens, tone, self._pixel_scale, look)
             except Exception:
-                self._use_gpu = False  # fall back for the rest of the session
-                self._tensor = None
-        return self._render_cpu(lens, tone)
+                # Only this frame falls back: the CPU is about 100x slower, and the card
+                # is usually short of memory because of something that will pass. Give up
+                # the zoomed-in copy, which is by far the largest thing held here.
+                self._full_tensor = None
+                _release_gpu_cache()
+        return self._render_cpu(lens, tone, look)
 
     # ---------- backends ----------
 
-    def _render_cpu(self, lens: LensSettings, tone: ToneSettings) -> np.ndarray:
+    def _render_cpu(self, lens: LensSettings, tone: ToneSettings, look: LookSettings) -> np.ndarray:
         from core.display import linear_to_srgb8
 
-        corrected = apply_lens_correction(self._proxy, lens)
-        return linear_to_srgb8(apply_tone(corrected, tone))
+        corrected = apply_lens_correction(self._proxy, lens, self._pixel_scale)
+        if self._wide:
+            tensor = _torch().from_numpy(np.ascontiguousarray(corrected, dtype=np.float32))
+            return self._develop(tensor, tone, look, self._pixel_scale)
+        return linear_to_srgb8(apply_tone(corrected, tone, self._base_curve))
 
-    def _render_gpu(self, lens: LensSettings, tone: ToneSettings) -> np.ndarray:
+    def _render_gpu(
+        self, image, lens: LensSettings, tone: ToneSettings, pixel_scale: float, look: LookSettings
+    ) -> np.ndarray:
         torch = _torch()
-        image = self._tensor
         if _lens_is_active(lens):
-            image = _gpu_lens_correction(torch, image, lens)
-        image = _gpu_tone(torch, image, tone)
+            image = _gpu_lens_correction(torch, image, lens, pixel_scale)
+        if self._wide:
+            return self._develop(image, tone, look, pixel_scale)
+        if tone.engine == ENGINE_LEGACY:
+            image = _gpu_tone_legacy(torch, image, tone)
+        else:
+            from core.tone_engine import tone_tensor
+
+            image = tone_tensor(image, tone, self._base_curve)
         srgb = torch.clamp(image, 0.0, 1.0).pow(_WORKING_GAMMA)
         return (srgb * 255.0 + 0.5).to(torch.uint8).cpu().numpy()
+
+    def _develop(self, image, tone: ToneSettings, look: LookSettings, pixel_scale: float) -> np.ndarray:
+        from core.develop_engine import develop
+        from core.rendering import to_8bit
+
+        return to_8bit(develop(image, tone, look, self._base_curve, pixel_scale)).cpu().numpy()
+
+
+def _release_gpu_cache() -> None:
+    try:
+        _torch().cuda.empty_cache()
+    except Exception:
+        pass  # no working GPU to release anything on
 
 
 def _downscale(rgb: np.ndarray, max_dimension: int) -> np.ndarray:
@@ -132,8 +207,8 @@ def _lens_is_active(lens: LensSettings) -> bool:
     return bool(lens.distortion or lens.vignetting or lens.remove_chromatic_aberration)
 
 
-def _gpu_tone(torch, image, tone: ToneSettings):
-    """Mirror of `core.tone_pipeline.apply_tone`."""
+def _gpu_tone_legacy(torch, image, tone: ToneSettings):
+    """Mirror of `core.tone_pipeline._apply_tone_legacy`."""
     img = image
     gains = white_balance_gains(tone.temperature, tone.tint)
     if gains != (1.0, 1.0, 1.0):
@@ -213,13 +288,22 @@ def _gpu_dehaze(torch, img, amount: float):
     """Mirror of `core.tone_pipeline._apply_dehaze`."""
     strength = (amount / 100.0) * _DEHAZE_STRENGTH
     dark_channel = img.min(dim=-1, keepdim=True).values
-    veil = torch.quantile(dark_channel.flatten().float(), 0.90).item()
+    veil = _percentile_90(dark_channel.flatten().float())
     if veil <= 1e-6:
         return img
     return (img - strength * veil) / max(1.0 - strength * veil, 1e-6)
 
 
-def _gpu_lens_correction(torch, image, lens: LensSettings):
+def _percentile_90(values) -> float:
+    """`torch.quantile(values, 0.9)`, without its 16-million-element limit."""
+    position = 0.90 * (values.numel() - 1)
+    below = int(position)
+    low = values.kthvalue(below + 1).values.item()
+    high = values.kthvalue(min(below + 2, values.numel())).values.item()
+    return low + (high - low) * (position - below)
+
+
+def _gpu_lens_correction(torch, image, lens: LensSettings, pixel_scale: float):
     """Mirror of `core.lens_correction.apply_lens_correction` using grid_sample."""
     import torch.nn.functional as F
 
@@ -246,7 +330,7 @@ def _gpu_lens_correction(torch, image, lens: LensSettings):
 
     if lens.remove_chromatic_aberration:
         radius = torch.sqrt(nx * nx + ny * ny)
-        shift = (_MAX_CA_SHIFT_PX / scale) * radius
+        shift = (_MAX_CA_SHIFT_PX * pixel_scale / scale) * radius
         red = _sample(planes[:, 0:1], nx * (1.0 - shift), ny * (1.0 - shift), geometry)
         blue = _sample(planes[:, 2:3], nx * (1.0 + shift), ny * (1.0 + shift), geometry)
         planes = torch.cat([red, planes[:, 1:2], blue], dim=1)

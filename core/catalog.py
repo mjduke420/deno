@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
+from core import formats
 from core.edit_state import EditState
 
 SCHEMA_VERSION = 2
@@ -299,7 +300,7 @@ class Catalog:
 
     def query_photos(self, photo_filter: PhotoFilter | None = None) -> list[Photo]:
         photo_filter = photo_filter or PhotoFilter()
-        clauses: list[str] = []
+        clauses: list[str] = [_photos_only()]
         params: list[object] = []
 
         if photo_filter.folder_id is not None:
@@ -328,7 +329,7 @@ class Catalog:
         if not photo_filter.include_missing:
             clauses.append("is_missing = 0")
 
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where = f"WHERE {' AND '.join(clauses)}"
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT * FROM photos {where} ORDER BY captured_at IS NULL, captured_at, filename",
@@ -341,7 +342,7 @@ class Catalog:
 
     def list_directories(self, folder_id: int | None = None) -> list[str]:
         """Every directory that actually contains photos, for building the folder tree."""
-        sql = "SELECT DISTINCT directory FROM photos WHERE directory IS NOT NULL"
+        sql = f"SELECT DISTINCT directory FROM photos WHERE directory IS NOT NULL AND {_photos_only()}"
         params: list[object] = []
         if folder_id is not None:
             sql += " AND folder_id = ?"
@@ -481,6 +482,12 @@ class Catalog:
         with self._lock, self._conn:
             cursor = self._conn.executemany(f"UPDATE photos SET {column} = ? WHERE id = ?", rows)
         return cursor.rowcount
+
+
+def _photos_only() -> str:
+    """SQL that leaves out JPEGs catalogued before deno was RAW only. They are hidden, not
+    deleted, because some carry edits."""
+    return "(" + " OR ".join(f"filename LIKE '%{suffix}'" for suffix in sorted(formats.PHOTO_SUFFIXES)) + ")"
 
 
 def _validate_flag(flag: str) -> None:

@@ -2,6 +2,8 @@ import numpy as np
 from PIL import Image
 
 from core.catalog import Photo
+from core.denoise import DENOISE_MAX
+from core.denoise_cache import DenoiseCache
 from core.edit_state import EditState
 from core.exporter import export_jpeg, export_photos, render_with_edits
 from core.tone_pipeline import ToneSettings
@@ -177,3 +179,53 @@ def test_unreadable_photo_is_counted_but_does_not_abort_the_batch(tmp_path):
 
     assert result.exported == 1
     assert result.failed == 1
+
+
+# ---------- denoise in batch export ----------
+
+
+class _FakeDenoiser:
+    def __init__(self):
+        self.calls = 0
+
+    def denoise(self, rgb, progress_cb=None):
+        self.calls += 1
+        return np.clip(rgb.astype(np.int32) + 640, 0, DENOISE_MAX).astype(np.uint16)
+
+
+def _mean(path):
+    with Image.open(path) as img:
+        return np.asarray(img).mean()
+
+
+def test_batch_export_denoises_only_photos_that_have_it_enabled(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    photos = [
+        _make_photo(source, "plain.jpg"),
+        _make_photo(source, "clean.jpg", edits=EditState(denoise_enabled=True, denoise_amount=1.0)),
+    ]
+    denoiser = _FakeDenoiser()
+
+    export_photos(photos, tmp_path / "out", quality=95, get_denoiser=lambda: denoiser)
+
+    assert denoiser.calls == 1
+    assert _mean(tmp_path / "out" / "clean.jpg") > _mean(tmp_path / "out" / "plain.jpg") + 30
+
+
+def test_batch_export_reuses_a_cached_denoise(tmp_path):
+    photo = _make_photo(tmp_path, edits=EditState(denoise_enabled=True, denoise_amount=1.0))
+    cache = DenoiseCache(tmp_path / "cache")
+    denoiser = _FakeDenoiser()
+
+    export_photos([photo], tmp_path / "a", quality=95, denoise_cache=cache, get_denoiser=lambda: denoiser)
+    export_photos([photo], tmp_path / "b", quality=95, denoise_cache=cache, get_denoiser=lambda: denoiser)
+
+    assert denoiser.calls == 1
+    assert _mean(tmp_path / "a" / "IMG_0001.jpg") == _mean(tmp_path / "b" / "IMG_0001.jpg")
+
+
+def test_a_photo_that_cannot_be_denoised_fails_rather_than_exporting_noisy(tmp_path):
+    photo = _make_photo(tmp_path, edits=EditState(denoise_enabled=True))
+    result = export_photos([photo], tmp_path / "out", quality=95)
+    assert (result.exported, result.failed) == (0, 1)

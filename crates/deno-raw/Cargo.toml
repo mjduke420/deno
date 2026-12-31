@@ -1,0 +1,19 @@
+[package]
+name = "deno-raw"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Reads RAW files into linear pixels"
+
+[dependencies]
+bytemuck.workspace = true
+deno-gpu.workspace = true
+rayon.workspace = true
+zune-jpeg = "0.5"
+# Exact, because its API and the numbers it reports change between releases.
+rawler = "=0.8.0"
+thiserror.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+deno-reference.workspace = true

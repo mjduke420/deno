@@ -70,7 +70,22 @@ QPushButton#moduleTab:checked {{
     border-bottom: 2px solid {ACCENT};
 }}
 
+QPushButton#panelTab {{
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid {BORDER};
+    border-radius: 0;
+    padding: 4px 2px;
+    color: {TEXT_DIM};
+}}
+QPushButton#panelTab:hover {{ color: {TEXT}; }}
+QPushButton#panelTab:checked {{ color: #ffffff; border-bottom: 2px solid {ACCENT}; }}
+
 QLabel {{ background: transparent; }}
+QLabel#dialogTitle {{ font-size: 16px; font-weight: 600; }}
+QLabel#dimmed {{ color: {TEXT_DIM}; }}
+QPushButton#primary {{ background-color: {ACCENT}; border-color: {ACCENT}; color: #ffffff; font-weight: 600; }}
+QPushButton#primary:disabled {{ background-color: #2c3b4b; border-color: #2c3b4b; color: #7a8794; }}
 
 QPushButton {{
     background-color: {PANEL_RAISED};

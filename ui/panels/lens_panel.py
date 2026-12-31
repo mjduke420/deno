@@ -42,6 +42,15 @@ class LensPanel(QWidget):
         form.setSpacing(4)
         self.panel.content_layout().addLayout(form)
 
+        self.profile_checkbox = QCheckBox("Enable Profile Corrections")
+        self.profile_checkbox.setChecked(True)
+        self.profile_checkbox.toggled.connect(self._on_profile_toggled)
+        form.addRow(self.profile_checkbox)
+        self.profile_label = QLabel("")
+        self.profile_label.setObjectName("dimmed")
+        self.profile_label.setWordWrap(True)
+        form.addRow(self.profile_label)
+
         for field_name, label, lo, hi in _SLIDER_SPECS:
             slider = ResettableSlider()
             slider.setRange(lo, hi)
@@ -82,9 +91,21 @@ class LensPanel(QWidget):
             slider.blockSignals(False)
             self._value_labels[field_name].setText(f"{round(value):+d}")
 
+        self.profile_checkbox.blockSignals(True)
+        self.profile_checkbox.setChecked(settings.use_profile)
+        self.profile_checkbox.blockSignals(False)
         self._ca_checkbox.blockSignals(True)
         self._ca_checkbox.setChecked(settings.remove_chromatic_aberration)
         self._ca_checkbox.blockSignals(False)
+
+    def show_lens(self, name: str | None, has_profile: bool) -> None:
+        """Say which lens was found, and whether there is a profile to apply."""
+        self.profile_checkbox.setEnabled(has_profile)
+        self.profile_label.setText((name or "Unknown lens") + ("" if has_profile else " (no profile)"))
+
+    def _on_profile_toggled(self, checked: bool) -> None:
+        self._settings = replace(self._settings, use_profile=checked)
+        self.settings_changed.emit(self._settings)
 
     def _make_slider_handler(self, field_name: str, value_label: QLabel):
         def handler(value: int) -> None:

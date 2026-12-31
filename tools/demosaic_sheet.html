@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>deno: Python and Rust side by side</title>
+<style>
+  body { margin: 0; background: #1e1e1e; color: #d8d8d8; font: 15px/1.5 system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 1; padding: 12px 24px; background: #2a2a2a; border-bottom: 1px solid #3c3c3c;
+           display: flex; gap: 8px 24px; align-items: center; flex-wrap: wrap; }
+  h1 { font-size: 17px; margin: 0; }
+  h2 { font-size: 16px; margin: 0; }
+  main { padding: 8px 24px 60px; }
+  main > p { max-width: 72ch; }
+  section { margin-top: 36px; }
+  section > p { margin: 0 0 10px; color: #9a9a9a; }
+  .row { display: flex; gap: 12px; margin-bottom: 20px; align-items: flex-start; }
+  .where { width: 150px; flex: none; font-size: 13px; }
+  .where img { display: block; max-width: 150px; margin-bottom: 6px; }
+  .where b, .where span { display: block; }
+  .where span { color: #9a9a9a; }
+  figure { margin: 0; }
+  figcaption { font-size: 13px; margin-bottom: 4px; }
+  .view { width: 480px; height: 360px; overflow: hidden; background: #141414; cursor: grab; touch-action: none; }
+  .view img { display: block; width: 480px; height: 360px; transform-origin: 0 0; image-rendering: pixelated;
+              user-select: none; -webkit-user-drag: none; }
+  .swapped figcaption { color: #ffb45c; }
+  button { font: inherit; color: inherit; background: #323232; border: 1px solid #3c3c3c; border-radius: 4px; padding: 3px 12px; cursor: pointer; }
+  button[aria-pressed=true] { background: #4a90d9; border-color: #4a90d9; color: #fff; }
+  kbd { background: #323232; border: 1px solid #3c3c3c; border-radius: 3px; padding: 0 6px; font: inherit; }
+</style>
+<header>
+  <h1>Python and Rust side by side</h1>
+  <span id="zoom">
+    <button data-zoom="1" aria-pressed="true">100%</button>
+    <button data-zoom="2" aria-pressed="false">200%</button>
+    <button data-zoom="4" aria-pressed="false">400%</button>
+  </span>
+  <span>Drag a crop to move both. Hold <kbd>Space</kbd> to swap them.</span>
+</header>
+<main>
+  <p>Each pair is the same piece of the same photo with deno's default look. The only difference is how
+     the missing colours between the sensor's pixels were filled in. Look for coloured specks or
+     zigzags along edges, maze-like patterns in fine texture, and which side holds more real detail.</p>
+<!-- photos -->
+</main>
+<script>
+  // Each row remembers which point its two crops show in the middle, as a share of the crop.
+  let zoom = 1;
+  const rows = [...document.querySelectorAll(".row")].map(row => ({ row, x: 0.5, y: 0.5 }));
+
+  function place(state) {
+    const half = 0.5 / zoom;
+    state.x = Math.min(1 - half, Math.max(half, state.x));
+    state.y = Math.min(1 - half, Math.max(half, state.y));
+    for (const image of state.row.querySelectorAll(".view img")) {
+      const left = (0.5 - state.x * zoom) * 480, top = (0.5 - state.y * zoom) * 360;
+      image.style.transform = `translate(${left}px, ${top}px) scale(${zoom})`;
+    }
+  }
+
+  document.getElementById("zoom").addEventListener("click", event => {
+    if (!event.target.dataset.zoom) return;
+    zoom = Number(event.target.dataset.zoom);
+    for (const button of document.querySelectorAll("#zoom button"))
+      button.setAttribute("aria-pressed", button === event.target);
+    event.target.blur();
+    rows.forEach(place);
+  });
+
+  for (const state of rows) {
+    for (const view of state.row.querySelectorAll(".view")) {
+      view.addEventListener("pointerdown", event => view.setPointerCapture(event.pointerId));
+      view.addEventListener("pointermove", event => {
+        if (!view.hasPointerCapture(event.pointerId)) return;
+        state.x -= event.movementX / 480 / zoom;
+        state.y -= event.movementY / 360 / zoom;
+        place(state);
+      });
+    }
+  }
+
+  function swap(on) {
+    if (document.body.classList.contains("swapped") === on) return;
+    document.body.classList.toggle("swapped", on);
+    for (const { row } of rows) {
+      const [first, second] = row.querySelectorAll("figure");
+      for (const part of ["figcaption", ".view img"]) {
+        const a = first.querySelector(part), b = second.querySelector(part);
+        const parent = a.parentNode, after = a.nextSibling;
+        b.parentNode.insertBefore(a, b);
+        parent.insertBefore(b, after);
+      }
+    }
+  }
+  addEventListener("keydown", event => { if (event.code === "Space") { event.preventDefault(); swap(true); } });
+  addEventListener("keyup", event => { if (event.code === "Space") swap(false); });
+  addEventListener("blur", () => swap(false));
+</script>
+</html>

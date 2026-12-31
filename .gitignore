@@ -29,3 +29,6 @@ thumbs/
 
 # Claude Code local state
 .claude/
+
+# Rust build output
+target/

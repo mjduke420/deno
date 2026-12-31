@@ -13,7 +13,7 @@ import numpy as np
 
 _MAX_DISTORTION_K1 = 0.35  # radial curvature at slider extremes
 _MAX_VIGNETTE_STRENGTH = 0.8  # corner brightness multiplier range at slider extremes
-_MAX_CA_SHIFT_PX = 3.0  # R/B channel radial shift (in normalized units) at full CA removal
+_MAX_CA_SHIFT_PX = 3.0  # R/B channel radial shift, in full-resolution pixels
 
 
 @dataclass(frozen=True)
@@ -21,16 +21,20 @@ class LensSettings:
     distortion: float = 0.0  # -100..100 (negative = pull corners in, positive = push corners out)
     vignetting: float = 0.0  # -100..100 (negative = darken corners, positive = brighten corners)
     remove_chromatic_aberration: bool = False
+    # Automatic corrections from core.lens_profile, for lenses it knows. Only the current
+    # engine has them, so this changes nothing about photos edited before.
+    use_profile: bool = True
 
 
-def apply_lens_correction(rgb: np.ndarray, settings: LensSettings) -> np.ndarray:
+def apply_lens_correction(rgb: np.ndarray, settings: LensSettings, pixel_scale: float = 1.0) -> np.ndarray:
+    """`pixel_scale` is the size of `rgb` relative to the full photo, for previews."""
     img = rgb
     if settings.distortion != 0.0:
         img = _correct_distortion(img, settings.distortion)
     if settings.vignetting != 0.0:
         img = _correct_vignetting(img, settings.vignetting)
     if settings.remove_chromatic_aberration:
-        img = _correct_chromatic_aberration(img)
+        img = _correct_chromatic_aberration(img, pixel_scale)
     return img
 
 
@@ -63,11 +67,11 @@ def _correct_vignetting(img: np.ndarray, amount: float) -> np.ndarray:
     return img * gain[..., None]
 
 
-def _correct_chromatic_aberration(img: np.ndarray) -> np.ndarray:
+def _correct_chromatic_aberration(img: np.ndarray, pixel_scale: float) -> np.ndarray:
     height, width = img.shape[:2]
     nx, ny, center_x, center_y, scale = _normalized_grid(height, width)
     radius = np.sqrt(nx * nx + ny * ny)
-    shift = (_MAX_CA_SHIFT_PX / scale) * radius
+    shift = (_MAX_CA_SHIFT_PX * pixel_scale / scale) * radius
 
     def shifted_channel(channel: np.ndarray, sign: float) -> np.ndarray:
         factor = 1.0 + sign * shift

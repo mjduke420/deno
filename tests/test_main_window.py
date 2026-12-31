@@ -10,7 +10,9 @@ from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from core.denoise import DENOISE_MAX
 from core.edit_state import EditState
+from core.preview_renderer import gpu_available
 from core.scanner import scan_folder
 from core.tone_pipeline import ToneSettings
 from ui.main_window import DEVELOP_PAGE, LIBRARY_PAGE, MainWindow
@@ -609,3 +611,98 @@ def _select_directory(window, label: str) -> None:
     assert matches, f"no tree node labelled {label!r}"
     tree.setCurrentItem(matches[0])
     window.refresh_photos()
+
+
+# ---------- denoise persistence, zoom detail ----------
+
+
+class _FakeDenoiser:
+    def denoise(self, rgb, progress_cb=None):
+        return DENOISE_MAX - rgb
+
+
+def test_denoise_is_still_on_after_reopening_a_photo(window):
+    photo = window.grid_model.photo_at(0)
+    window.open_in_develop(photo)
+    view = window.develop_view
+    view.pipeline.run_denoise(_FakeDenoiser())
+    view._on_denoise_finished()
+    denoised = view.pipeline.render_preview().copy()
+
+    window.open_in_develop(window.grid_model.photo_at(1))
+    assert not view.denoise_panel.checkbox.isChecked()
+    window.open_in_develop(photo)
+
+    assert view.denoise_panel.checkbox.isChecked()
+    assert (view.pipeline.render_preview() == denoised).all()
+
+
+def test_removing_a_folder_evicts_its_denoise_results(window, monkeypatch):
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    photo = window.grid_model.photo_at(0)
+    window.open_in_develop(photo)
+    window.develop_view.pipeline.run_denoise(_FakeDenoiser())
+    assert window.denoise_cache.get(photo.path, wide=True) is not None
+
+    window._on_remove_folder(photo.folder_id)
+
+    assert window.denoise_cache.get(photo.path) is None
+
+
+def test_applying_a_preset_keeps_the_denoise_box_ticked(window):
+    window.open_in_develop(window.grid_model.photo_at(0))
+    view = window.develop_view
+    view.pipeline.run_denoise(_FakeDenoiser())
+    view._on_denoise_finished()
+
+    window._on_preset_apply(window.catalog.get_preset_by_name("Skittles").id)
+
+    assert view.pipeline.denoise_enabled
+    assert view.denoise_panel.checkbox.isChecked()
+
+
+@pytest.mark.skipif(not gpu_available(), reason="no CUDA device")
+def test_zooming_in_shows_full_resolution_pixels(window, shoot):
+    path = shoot / "big.png"
+    Image.effect_noise((3000, 2000), 60).convert("RGB").save(path)
+    window.load_raw_file(str(path))
+    view = window.develop_view
+    assert view.image_view.pixmap_size().width() == 2048
+
+    view.image_view.zoom_to_actual_size()
+    view._render_detail()
+
+    assert view.image_view.pixmap_size().width() == 3000
+
+
+def test_a_burst_of_slider_moves_renders_only_the_latest(window, qt_app, monkeypatch):
+    """If moves arrive faster than frames, drawing each one leaves the photo trailing
+    behind the mouse."""
+    window.open_in_develop(window.grid_model.photo_at(0))
+    view = window.develop_view
+    qt_app.processEvents()
+    rendered = []
+    render = view.pipeline.render_preview
+
+    def counting_render():
+        rendered.append(view.pipeline.tone.contrast)
+        return render()
+
+    monkeypatch.setattr(view.pipeline, "render_preview", counting_render)
+
+    for value in range(1, 21):
+        view.exposure_panel._sliders["contrast"].setValue(value)
+    qt_app.processEvents()
+
+    assert rendered == [20.0]
+
+
+@pytest.mark.raw_only
+def test_a_jpeg_given_on_the_command_line_is_refused(window, tmp_path, monkeypatch):
+    shown = []
+    monkeypatch.setattr("ui.main_window.QMessageBox.information", lambda *args: shown.append(args))
+    jpeg = tmp_path / "export.jpg"
+    Image.new("RGB", (8, 8)).save(jpeg)
+    window.load_raw_file(str(jpeg))
+    assert len(shown) == 1
+    assert not window.develop_view.has_photo()

@@ -9,12 +9,18 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPushButton,
     QSlider,
     QVBoxLayout,
     QWidget,
 )
 
-from core.tone_pipeline import MAX_TEMPERATURE, MIN_TEMPERATURE, ToneSettings
+from core.tone_pipeline import (
+    ENGINE_CURRENT,
+    MAX_TEMPERATURE,
+    MIN_TEMPERATURE,
+    ToneSettings,
+)
 from ui.collapsible_panel import CollapsiblePanel
 
 # (field, label, slider min, slider max, divisor from slider int -> value, section)
@@ -29,6 +35,7 @@ _SLIDER_SPECS = [
     ("shadows", "Shadows", -100, 100, 1.0, "Tone"),
     ("whites", "Whites", -100, 100, 1.0, "Tone"),
     ("blacks", "Blacks", -100, 100, 1.0, "Tone"),
+    ("texture", "Texture", -100, 100, 1.0, "Presence"),
     ("clarity", "Clarity", -100, 100, 1.0, "Presence"),
     ("dehaze", "Dehaze", -100, 100, 1.0, "Presence"),
     ("vibrance", "Vibrance", -100, 100, 1.0, "Presence"),
@@ -48,6 +55,9 @@ class ResettableSlider(QSlider):
         self.setValue(self._default_value)
         event.accept()
 
+    def wheelEvent(self, event) -> None:
+        event.ignore()  # let the panel scroll, rather than change whatever is under the mouse
+
 
 class ExposurePanel(QWidget):
     settings_changed = Signal(object)  # emits a ToneSettings
@@ -63,6 +73,15 @@ class ExposurePanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.panel = CollapsiblePanel("Basic", self)
         body = self.panel.content_layout()
+
+        self.update_engine_button = QPushButton("Update to new tone engine")
+        self.update_engine_button.setToolTip(
+            "This photo was edited with an earlier version of the renderer.\n"
+            "Updating unlocks the curve, colour and detail panels. It keeps your slider values but changes how the photo looks."
+        )
+        self.update_engine_button.setVisible(False)
+        self.update_engine_button.clicked.connect(self._on_update_engine)
+        body.addWidget(self.update_engine_button)
 
         defaults = ToneSettings()
         current_section = None
@@ -116,6 +135,7 @@ class ExposurePanel(QWidget):
         user edit and overwrite the very settings being loaded.
         """
         self._settings = settings
+        self.update_engine_button.setVisible(settings.engine != ENGINE_CURRENT)
         for field_name, slider in self._sliders.items():
             value = getattr(settings, field_name)
             divisor = self._divisors[field_name]
@@ -123,6 +143,11 @@ class ExposurePanel(QWidget):
             slider.setValue(round(value * divisor))
             slider.blockSignals(False)
             self._value_labels[field_name].setText(_format_value(field_name, value, divisor))
+
+    def _on_update_engine(self) -> None:
+        self._settings = replace(self._settings, engine=ENGINE_CURRENT)
+        self.update_engine_button.setVisible(False)
+        self.settings_changed.emit(self._settings)
 
     def _make_slider_handler(self, field_name: str, divisor: float, value_label: QLabel):
         def handler(raw_value: int) -> None:

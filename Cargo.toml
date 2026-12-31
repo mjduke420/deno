@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+# float_roundtrip: a slider value must come back exactly as it was saved.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+tempfile = "3"
+rayon = "1"
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
+# The version egui 0.38 uses, so that the window can draw what the engine rendered.
+wgpu = "30"
+deno-gpu = { path = "crates/deno-gpu" }
+deno-core = { path = "crates/deno-core" }
+deno-engine = { path = "crates/deno-engine" }
+deno-export = { path = "crates/deno-export" }
+deno-raw = { path = "crates/deno-raw" }
+deno-reference = { path = "crates/deno-reference" }
+
+# Pixel code is unusable unoptimised, so keep some optimisation in dev builds.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
