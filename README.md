@@ -1,10 +1,20 @@
-# RAW Library
+# deno
 
-A Lightroom-style photo manager and RAW editor: catalog your shoots, cull them with
-star ratings, develop the keepers with GPU AI denoise, and batch-export portfolio JPEGs.
+Deno is a RAW file manager and darkroom development tool. Built for Linux first using Rust, with deno you can catalog your shoots, cull them with star ratings, develop the keepers with GPU AI denoise, and batch-export portfolio JPEGs.
 
-Non-destructive and reference-in-place — your original RAW files are never modified,
-moved or copied. (Importing copies photos off a camera; the camera is only read.)
+Non-destructive and reference-in-place: your original RAW files are never modified, moved or copied. Import directly from your Canon camera. Supports CR2 and CR3 RAW formats.
+
+## Status
+
+There are two versions in this repo.
+
+- **Python version** (`main.py`, `core/`, `ui/`): the one you can use today. It has the window, the
+  library, culling, develop with AI denoise, camera import and batch export. It gets no new features.
+- **Rust version** (`crates/`, plan in `docs/plans/rust-rewrite.md`): reads CR2 and CR3 files, renders
+  them with every develop slider, and exports JPEGs from the command line. It has no window, no AI
+  denoise and no camera import yet.
+
+Only CR3 files from a Canon EOS R8 have been tested so far.
 
 ### Library
 
@@ -21,19 +31,24 @@ up with the mouse.
 
 ![Develop module](docs/develop.png)
 
-## Running
+## Running the Python version
+
+Set up once with the steps at the top of `requirements-linux.txt`:
 
 ```bash
-.venv\Scripts\python.exe main.py            # opens the library
-.venv\Scripts\python.exe main.py photo.CR3  # opens one file straight into Develop
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-linux.txt
+.venv/bin/pip install --no-deps nafnetlib==0.1.0
 ```
 
-On Linux, set up once with the steps at the top of `requirements-linux.txt`, then:
+Then:
 
 ```bash
-.venv/bin/python main.py
-.venv/bin/python main.py photo.CR3
+.venv/bin/python main.py            # opens the library
+.venv/bin/python main.py photo.CR3  # opens one file straight into Develop
 ```
+
+On Windows, use `requirements.txt` and `.venv\Scripts\python.exe` instead.
 
 ## Modules
 
@@ -44,16 +59,17 @@ Switch modules with the tabs at the top right, or with the keyboard:
 | `G` | **Library** | Thumbnail grid, folders, rating and filtering |
 | `D` | **Develop** | Denoise, exposure, lens corrections, presets, single export |
 
-Every panel collapses — click its title bar to fold away a section you aren't using.
+Every panel collapses: click its title bar to fold away a section you aren't using.
 
 ### Library
 
-- **Add Folder…** (`Ctrl+O`) catalogs a folder recursively. Re-scanning is safe — it
+- **Add Folder...** (`Ctrl+O`) catalogs a folder recursively. Re-scanning is safe: it
   refreshes file metadata and *never* touches your ratings or edits.
-- **Import from Camera…** (`Ctrl+Shift+I`) opens by itself when a camera is connected over
-  USB or a memory card is inserted (Linux). It copies new RAW files into dated folders such
-  as `2026 July/2026_07_20`, and checks each copy against the original.
-- **File > Import Settings…** sets the destination (`Desktop/RAW` at first), how folders are
+- **Import from Camera...** (`Ctrl+Shift+I`) opens by itself when a camera is connected over
+  USB or a memory card is inserted (Linux). This is the one time deno copies files: it copies
+  new RAW files off the camera into dated folders such as `2026 July/2026_07_20`, and checks
+  each copy against the original. Nothing on the camera is changed or deleted.
+- **File > Import Settings...** sets the destination (`Desktop/RAW` at first), how folders are
   laid out, and whether the panel opens by itself.
 - Filter by folder, minimum star rating, flag and colour label.
 - **Batch Export** sends either the selected photos or everything matching the current
@@ -63,7 +79,7 @@ Culling keys (apply to the whole selection):
 
 | Keys | Action |
 |------|--------|
-| `0`–`5` | Set star rating |
+| `0` to `5` | Set star rating |
 | `P` / `X` / `U` | Pick / reject / unflag |
 | `6` `7` `8` `9` | Red / yellow / green / blue label |
 | `` ` `` | Clear colour label |
@@ -71,8 +87,8 @@ Culling keys (apply to the whole selection):
 
 ### Develop
 
-Adjustments are saved per photo automatically — switching photos, returning to the
-library, or quitting all flush your edits to the catalog first.
+Adjustments are saved per photo automatically: switching photos, returning to the
+library, or quitting all save your edits to the catalog first.
 
 - **AI Denoise** runs NAFNet-SIDD on the GPU (~19s for a 24MP frame on an RTX 3090).
   The result is kept on disk, so reopening the photo brings it straight back.
@@ -81,7 +97,7 @@ library, or quitting all flush your edits to the catalog first.
   they are shared across every folder in your library.
 - **Tone Curve, Color Mixer, Color Grading, Detail and Calibration** work on the same scales
   as Lightroom's.
-- **Settings from Lightroom File…** (`Ctrl+L`) reads the settings stored in a JPEG exported by
+- **Settings from Lightroom File...** (`Ctrl+L`) reads the settings stored in a JPEG exported by
   Lightroom, or an `.xmp` sidecar. Masks, healing, crop, grain and vignettes are not carried
   over; the status bar says when a file had any.
 - `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo, `Ctrl+Shift+C` / `Ctrl+Shift+V` copy and paste
@@ -101,20 +117,21 @@ library, or quitting all flush your edits to the catalog first.
 ## Where your data lives
 
 ```
-%LOCALAPPDATA%\RawDenoise\   (Linux: ~/RawDenoise/)
+~/RawDenoise/        (Windows: %LOCALAPPDATA%\RawDenoise\)
   catalog.db     <- folders, photos, ratings, flags, labels, per-photo edits, presets
-  thumbs\        <- cached grid thumbnails (safe to delete; they regenerate)
-  denoise\       <- AI denoise results, up to 20 GB (safe to delete; re-run to rebuild)
-models\          <- NAFNet denoise weights (~443 MB, downloaded on first denoise)
+  thumbs/        <- cached grid thumbnails (safe to delete; they regenerate)
+  denoise/       <- AI denoise results, up to 20 GB (safe to delete; re-run to rebuild)
+models/          <- in the repo: NAFNet denoise weights (~443 MB, downloaded on first denoise)
 ```
 
-**`catalog.db` is the only irreplaceable file** — it holds every rating and edit you've
+**`catalog.db` is the only irreplaceable file:** it holds every rating and edit you've
 made. Back it up. Deleting `thumbs/` only costs regeneration time.
 
 ## Supported formats
 
-RAW only: CR3, CR2, ORF, NEF, ARW, DNG, RAF, RW2, PEF, SRW. JPEGs and other images in the same
-folders are ignored; JPEG is what deno exports.
+The Rust version reads CR2 and CR3. The Python version also opens ORF, NEF, ARW, DNG, RAF,
+RW2, PEF and SRW, but only CR3 has been tested. JPEGs and other images in the same folders
+are ignored; JPEG is what deno exports.
 
 ## Performance notes
 
@@ -122,7 +139,7 @@ folders are ignored; JPEG is what deno exports.
 (~0.1s per photo) rather than a full demosaic decode (~1s). Thumbnails generate
 lazily as you scroll and are cached to disk; decoded pixmaps are held in a bounded
 LRU so memory doesn't grow with library size. Cataloging runs about 0.17s per photo,
-so a 100–250 shot shoot takes 20–45 seconds.
+so a shoot of 100 to 250 photos takes 20 to 45 seconds.
 
 **Editing.** Sliders render from a screen-resolution proxy kept resident on the GPU,
 so adjusting exposure doesn't reprocess 24 megapixels on the CPU. Measured on a 24MP
@@ -151,19 +168,20 @@ by parity tests.
 
 ## Rust version
 
-A rewrite in Rust is under way in `crates/`; the plan and its state are in
-`docs/plans/rust-rewrite.md`. It has no window yet. The Python version gets no new features.
+The rewrite lives in `crates/`; the plan and its state are in `docs/plans/rust-rewrite.md`.
 
 ```bash
 cargo test --workspace                                # quick tests
 cargo test --release --workspace -- --include-ignored # also against the Python version and the real catalog
 cargo run --release -p deno-cli -- info photo.CR3
+cargo run --release -p deno-cli -- export photo.CR3 out.jpg [--settings-from lightroom.jpg] [--quality 95]
 ```
 
-The second needs the recorded references: see `tests/reference/README.md`.
+The second needs the recorded references: see `tests/reference/README.md`. `--settings-from`
+takes a Lightroom JPEG or `.xmp` sidecar.
 
 ## Tests
 
 ```bash
-.venv\Scripts\python.exe -m pytest tests/ -q
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q
 ```
