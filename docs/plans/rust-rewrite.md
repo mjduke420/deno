@@ -1,6 +1,6 @@
 # Plan: deno in Rust
 
-Status: steps 1 to 10b done on 2026-12-30, and Mat is happy with the quality. Next: step 11. Written 2026-12-30.
+Status: steps 1 to 11 done on 2026-12-30, and Mat is happy with the quality. Next: step 12. Written 2026-12-30.
 
 The Python version is frozen: no new features go into it, and everything new is Rust only.
 
@@ -270,8 +270,8 @@ one entry per path. A file restored from the Trash is found again by "Look for n
 rating and edits are gone.
 Depends on: 10
 
-### Step 11: The other Develop panels
-Files: `crates/deno-app/src/panels/*.rs`
+### Step 11: The other Develop panels (done)
+Files: `crates/deno-app/src/{editor,history,panels/*}.rs`
 Do: curve, mixer, grading wheels, detail, lens, calibration, presets, histogram. Saving as you
 edit, undo and redo, copy and paste, before/after. The Reset button under Presets, and the
 right-click rating menu on the photo and filmstrip (the same menu code as step 10).
@@ -279,6 +279,11 @@ Acceptance: every control in the Python version is present and moves the photo; 
 restart; Reset gives the same picture as a never-edited photo, keeps the rating, and one undo brings
 every edit back; a rating set in Develop shows in the library.
 Test: `cargo test -p deno-app`
+`cargo test --release -p deno-app -- --ignored` drives the whole window on copies of three real photos.
+Measured at 1920x1080 with every slider in use and the histogram counted: 4 ms to render, 10 ms a frame.
+Edits are saved 0.4 s after a change comes to rest, and when the photo, page or window is closed. Undo
+lasts while a photo is open, as in Python. Pasting onto photos that are not open can't be undone.
+Not in it: denoise (step 14), and exporting from the window (step 13).
 Depends on: 9, 10
 
 ### Step 12: Camera import

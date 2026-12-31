@@ -17,11 +17,13 @@ use deno_core::settings::{LensSettings, LookSettings, ToneSettings};
 use deno_gpu::{Error, Gpu, Kernel, Pass};
 use wgpu::Buffer;
 
+pub use curves::point_curve;
 use detail::{Noise, Sharpen};
 use lens::Corrector;
 pub use lens::Lens;
 use profile::PROFILE;
 use screen::Screen;
+pub use screen::{Counting, Tones};
 
 /// Long edge of the reduced copy that neighbourhood steps work on.
 const ANALYSIS_SIZE: f64 = 768.0;
@@ -143,6 +145,11 @@ impl Engine {
     /// A finished photo as a texture for the window to draw.
     pub fn texture(&self, gpu: &Gpu, photo: &Photo) -> Result<wgpu::Texture, Error> {
         self.screen.texture(gpu, photo)
+    }
+
+    /// Start counting how often each tone occurs in a finished photo.
+    pub fn count_tones(&self, gpu: &Gpu, photo: &Photo) -> Result<Counting, Error> {
+        self.screen.count_tones(gpu, photo)
     }
 
     /// Undo what the lens did, and apply the lens sliders. Comes before [`Engine::develop`], and

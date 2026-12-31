@@ -848,6 +848,7 @@ dependencies = [
  "jpeg-encoder",
  "png",
  "rfd",
+ "serde_json",
  "tempfile",
  "wgpu",
 ]

@@ -4,19 +4,19 @@
 
 mod app;
 mod ask;
+mod editor;
 mod folders;
 mod grid;
+mod history;
 mod library;
 mod loading;
 mod marks;
+mod panels;
 mod photo_view;
 mod preview;
 mod reading;
 mod selection;
 mod slider;
-mod panels {
-    pub mod basic;
-}
 mod theme;
 mod thumbs;
 mod timings;

@@ -47,3 +47,17 @@ fn pack(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= sizes.from_size) { return; }
     packed[id.y * sizes.stride + id.x] = pack4x8unorm(vec4(load(id.x, id.y), 1.0));
 }
+
+// 256 counts for each colour, then how many pixels are black and how many white in any of them.
+@group(0) @binding(4) var<storage, read_write> counts: array<atomic<u32>>;
+
+@compute @workgroup_size(8, 8)
+fn count_tones(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= sizes.from_size) { return; }
+    let tone = vec3<u32>(clamp(load(id.x, id.y), vec3(0.0), vec3(1.0)) * 255.0 + 0.5);
+    atomicAdd(&counts[tone.r], 1u);
+    atomicAdd(&counts[256u + tone.g], 1u);
+    atomicAdd(&counts[512u + tone.b], 1u);
+    if any(tone <= vec3(1u)) { atomicAdd(&counts[768], 1u); }
+    if any(tone >= vec3(254u)) { atomicAdd(&counts[769], 1u); }
+}

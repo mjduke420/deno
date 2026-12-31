@@ -652,3 +652,29 @@ fn the_texture_holds_the_photos_pixels() {
         assert_eq!(f32::from(bytes[place]), (value * 255.0).round());
     }
 }
+
+#[test]
+fn tones_are_counted_as_the_screen_shows_them() {
+    let (width, height) = (61, 43);
+    let mut values: Vec<f32> = (0..width * height * 3)
+        .map(|n| (n * 7 % 251 + 2) as f32 / 255.0)
+        .collect();
+    values[0] = -0.5; // two pixels that are black in one colour, and one that is white
+    values[4] = 1.0 / 255.0;
+    values[8] = 7.0;
+    let (gpu, engine) = &*CARD;
+    let counting = engine
+        .count_tones(gpu, &upload(width, height, 1.0, &values))
+        .unwrap();
+    gpu.finish().unwrap();
+    let tones = counting.tones(gpu).unwrap().unwrap();
+    let mut expected = [const { [0_u32; 256] }; 3];
+    for (n, value) in values.iter().enumerate() {
+        expected[n % 3][(value.clamp(0.0, 1.0) * 255.0).round() as usize] += 1;
+    }
+    for (ours, expected) in tones.counts.iter().zip(&expected) {
+        assert_eq!(ours[..], expected[..]);
+    }
+    let pixels = (width * height) as f64;
+    assert_eq!((tones.crushed, tones.blown), (2.0 / pixels, 1.0 / pixels));
+}

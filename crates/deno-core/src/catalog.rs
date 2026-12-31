@@ -547,6 +547,20 @@ impl Catalog {
         }
     }
 
+    /// Edits for several photos, all or none.
+    pub fn save_all_edits(&self, edits: &[(i64, EditState)]) -> Result<()> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        for (id, edits) in edits {
+            transaction.execute(
+                "UPDATE photos SET edits_json = ?1 WHERE id = ?2",
+                params![edits.to_json(), id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn edits(&self, photo_id: i64) -> Result<EditState> {
         Ok(self
             .photo(photo_id)?

@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use deno_core::catalog::Catalog;
 use deno_core::formats::is_photo;
-use deno_core::settings::EditState;
 use deno_export::lens_of;
 use deno_gpu::Gpu;
 use deno_raw::{Demosaicer, Metadata};
@@ -17,9 +16,9 @@ use eframe::egui::{
     Panel, Rect, RichText, ScrollArea, Sense, Ui, ViewportCommand, pos2, vec2,
 };
 
-use crate::library::Library;
+use crate::editor::Editor;
+use crate::library::{Library, Request};
 use crate::loading::{self, News};
-use crate::panels::basic;
 use crate::photo_view::{Frame, PhotoView, render_size};
 use crate::preview::Preview;
 use crate::timings::{Scrolling, Timings};
@@ -50,7 +49,7 @@ pub struct App {
     photo: Option<Open>,
     loading: Option<(PathBuf, Receiver<News>)>,
     message: Option<String>,
-    edits: EditState,
+    editor: Editor,
     view: PhotoView,
     last_canvas: Rect,
     timings: Option<Timings>,
@@ -61,6 +60,7 @@ pub struct App {
 
 /// The photo in the window.
 struct Open {
+    id: Option<i64>,
     path: PathBuf,
     metadata: Metadata,
     size: egui::Vec2,
@@ -92,7 +92,7 @@ impl App {
                 .join("RawDenoise"),
         };
         let catalog = Arc::new(Catalog::open_library(&folder)?);
-        let library = Library::new(catalog, folder, &context.egui_ctx);
+        let library = Library::new(catalog.clone(), folder, &context.egui_ctx);
         let has_photo = options.photo.is_some();
         let mut app = Self {
             page: Page::Library,
@@ -105,7 +105,7 @@ impl App {
             photo: None,
             loading: None,
             message: None,
-            edits: EditState::default(),
+            editor: Editor::new(catalog),
             view: PhotoView::default(),
             last_canvas: Rect::ZERO,
             timings: (options.timings && has_photo).then(Timings::new),
@@ -154,6 +154,7 @@ impl App {
     }
 
     fn go_to(&mut self, page: Page) {
+        self.editor.flush();
         self.page = page;
         if let Some(id) = self.current {
             self.library.show_photo(id);
@@ -168,15 +169,18 @@ impl App {
         if self.next.is_some_and(|(id, _)| gone.ids.contains(&id)) {
             self.next = None;
         }
-        if !self.current.is_some_and(|id| gone.ids.contains(&id)) {
+        let is_gone = |id: Option<i64>| id.is_some_and(|id| gone.ids.contains(&id));
+        if is_gone(self.photo.as_ref().and_then(|photo| photo.id)) {
+            self.photo = None;
+            self.editor.forget();
+            self.preview.close();
+        }
+        if !is_gone(self.current) {
             return;
         }
         self.current = None;
         self.loading = None;
-        self.photo = None;
         self.message = None;
-        self.edits = EditState::default();
-        self.preview.close();
         if self.page == Page::Develop
             && let Some(next) = gone.next
         {
@@ -185,7 +189,7 @@ impl App {
     }
 
     fn keys(&mut self, context: &Context) {
-        if self.library.is_asking() || context.text_edit_focused() {
+        if self.library.is_asking() || self.editor.is_asking() || context.text_edit_focused() {
             return;
         }
         let (library, develop, folder) = context.input_mut(|input| {
@@ -204,6 +208,37 @@ impl App {
         if folder {
             self.library.ask_for_folder(context);
         }
+        if self.page == Page::Develop {
+            self.editor.keys(context);
+        }
+        let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
+        let (copy, paste) = context.input_mut(|input| {
+            (
+                input.consume_key(shifted, Key::C),
+                input.consume_key(shifted, Key::V),
+            )
+        });
+        let photos = match self.page {
+            Page::Library => self.library.selected(),
+            Page::Develop => self.current.into_iter().collect(),
+        };
+        // A photo that was dropped on the window and is in no folder of the library.
+        let is_loose = self.page == Page::Develop && self.current.is_none() && self.photo.is_some();
+        if copy && (!photos.is_empty() || is_loose || self.photo.is_none()) {
+            self.editor.copy(photos.first().copied());
+        }
+        if paste {
+            self.editor.paste(&photos, is_loose);
+        }
+    }
+
+    fn requests(&mut self) {
+        match self.library.take_request() {
+            Some(Request::CopySettings(id)) => self.editor.copy(Some(id)),
+            Some(Request::PasteSettings(ids)) => self.editor.paste(&ids, false),
+            None => {}
+        }
+        self.library.can_paste = self.editor.can_paste();
     }
 
     /// The photo selected in the library, or else the one that was open.
@@ -266,7 +301,9 @@ impl App {
         if let Some(id) = clicked {
             self.open_by_id(id, &window);
         }
-        if let Some(id) = self.library.strip_keys(&window, self.current) {
+        if !self.editor.is_asking()
+            && let Some(id) = self.library.strip_keys(&window, self.current)
+        {
             self.next = Some((id, Instant::now() + SETTLE));
         }
         if let Some((id, when)) = self.next {
@@ -282,9 +319,7 @@ impl App {
             .frame(side)
             .show(ui, |ui| {
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    ui.add_enabled_ui(self.photo.is_some(), |ui| {
-                        basic::show(ui, &mut self.edits.tone);
-                    });
+                    self.editor.show(ui, self.preview.tones.as_ref());
                 });
             });
         CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
@@ -305,15 +340,16 @@ impl App {
                     self.message = None;
                     // The old one first, so that both are never on the card longer than needed.
                     self.preview.close();
-                    self.edits = EditState::default();
                     self.view = PhotoView::default();
+                    let lens = lens_of(&opened.metadata);
+                    self.editor.open(self.current, lens.clone());
                     self.photo = Some(Open {
+                        id: self.current,
                         size: vec2(opened.photo.width as f32, opened.photo.height as f32),
                         path: opened.path,
                         metadata: opened.metadata,
                     });
-                    let lens = self.photo.as_ref().map(|photo| lens_of(&photo.metadata));
-                    self.preview.open(opened.photo, lens.unwrap_or_default());
+                    self.preview.open(opened.photo, lens);
                 }
             }
         }
@@ -346,7 +382,10 @@ impl App {
         if std::mem::take(&mut self.start_zoomed) {
             self.view.toggle(&frame, frame.canvas.center());
         }
-        if response.dragged() {
+        if let Some(id) = photo.id {
+            response.context_menu(|ui| self.library.menu(ui, &[id]));
+        }
+        if response.dragged() && !response.dragged_by(egui::PointerButton::Secondary) {
             self.view.drag(&frame, response.drag_delta() * density);
         }
         if let Some(mouse) = response
@@ -378,8 +417,9 @@ impl App {
 
         let wanted = render_size(photo.size, self.view.zoom(&frame));
         let fitted = render_size(photo.size, PhotoView::default().zoom(&frame));
+        let edits = self.editor.shown();
         let start = Instant::now();
-        if let Some(wait) = self.preview.update(&self.edits, wanted, fitted) {
+        if let Some(wait) = self.preview.update(&edits, wanted, fitted) {
             ui.ctx().request_repaint_after(wait);
         }
         if let Some(timings) = &mut self.timings {
@@ -392,8 +432,19 @@ impl App {
             ui.painter()
                 .with_clip_rect(canvas)
                 .image(texture, place, whole, Color32::WHITE);
+            if self.editor.shows_before {
+                let corner = canvas.min + vec2(14.0, 10.0);
+                let font = egui::FontId::proportional(14.0);
+                let text = ui
+                    .painter()
+                    .layout_no_wrap("Before".into(), font, theme::TEXT);
+                let back = Rect::from_min_size(corner, text.size()).expand2(vec2(8.0, 4.0));
+                ui.painter()
+                    .rect_filled(back, 3.0, Color32::from_black_alpha(170));
+                ui.painter().galley(corner, text, theme::TEXT);
+            }
         }
-        if self.preview.is_finished(&self.edits, wanted) {
+        if self.preview.is_finished(&edits, wanted) {
             self.photograph_the_window(ui.ctx());
         }
         self.run_timings(ui, canvas, wanted, density);
@@ -405,6 +456,17 @@ impl App {
                 ui.label(self.library.count());
                 if let Some(text) = &self.library.message {
                     ui.label(RichText::new(text).color(theme::TEXT_DIM));
+                }
+                if let Some(text) = &self.editor.message {
+                    let warning = self.editor.is_warning;
+                    ui.colored_label(
+                        if warning {
+                            theme::WARNING
+                        } else {
+                            theme::TEXT_DIM
+                        },
+                        text,
+                    );
                 }
                 if let Some(text) = &self.message {
                     ui.colored_label(theme::WARNING, text);
@@ -423,6 +485,16 @@ impl App {
             let card = card.map(|problem| format!("Showing the last picture: {problem}"));
             if let Some(text) = card.as_ref().or(self.message.as_ref()) {
                 ui.colored_label(theme::WARNING, text);
+            } else if let Some(text) = &self.editor.message {
+                let warning = self.editor.is_warning;
+                ui.colored_label(
+                    if warning {
+                        theme::WARNING
+                    } else {
+                        theme::TEXT_DIM
+                    },
+                    text,
+                );
             } else if let Some(text) = &self.library.message {
                 ui.label(RichText::new(text).color(theme::TEXT_DIM));
             }
@@ -433,8 +505,10 @@ impl App {
                         photo: photo.size,
                     };
                     ui.label(format!("{:.0}%", self.view.zoom(&frame) * 100.0));
-                    let note = "Edits are not saved yet in this version";
-                    ui.label(RichText::new(note).color(theme::TEXT_DIM));
+                    if !self.editor.is_kept() && self.timings.is_none() {
+                        let note = "Not in the library, so edits are not kept";
+                        ui.colored_label(theme::WARNING, note);
+                    }
                 });
             }
         });
@@ -446,7 +520,7 @@ impl App {
         };
         ui.ctx().request_repaint();
         if let Some(edits) = timings.next() {
-            self.edits = edits;
+            self.editor.try_out(edits);
         } else if let Some(timings) = self.timings.take() {
             let window = ui.ctx().content_rect().union(canvas).size() * density;
             let window = [window.x as u32, window.y as u32];
@@ -469,6 +543,12 @@ impl App {
     }
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.editor.flush();
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, context: &Context, _: &mut eframe::Frame) {
         self.receive();
@@ -487,6 +567,8 @@ impl eframe::App for App {
         self.library.receive(context);
         self.close_deleted(context);
         self.keys(context);
+        self.requests();
+        self.editor.settle(context);
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -512,6 +594,7 @@ impl eframe::App for App {
             Page::Library => self.library_page(ui),
             Page::Develop => self.develop_page(ui),
         }
+        self.editor.ask(ui.ctx());
         self.library.ask(ui.ctx());
         self.library.thumbs.end();
         if self.page == Page::Library && self.library.thumbs.is_idle() && !self.library.is_busy() {
@@ -554,3 +637,6 @@ fn write_png(path: &Path, image: &ColorImage) -> Result<(), Box<dyn Error>> {
     writer.write_image_data(bytemuck::cast_slice(image.pixels()))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

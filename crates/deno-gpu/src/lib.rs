@@ -191,6 +191,13 @@ impl Gpu {
 
     /// Copy a buffer's numbers back from the card.
     pub fn read(&self, buffer: &wgpu::Buffer) -> Result<Vec<f32>, Error> {
+        let reading = self.read_later(buffer)?;
+        self.finish()?;
+        reading.numbers()
+    }
+
+    /// Start copying a buffer's numbers back, without waiting for them.
+    pub fn read_later(&self, buffer: &wgpu::Buffer) -> Result<Reading, Error> {
         let copy = self.checked(|| {
             let copy = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("read back"),
@@ -203,17 +210,48 @@ impl Gpu {
             self.queue.submit([encoder.finish()]);
             copy
         })?;
-        let (sender, receiver) = mpsc::channel();
+        let (sender, ready) = mpsc::channel();
         copy.map_async(wgpu::MapMode::Read, .., move |result| {
             let _ = sender.send(result);
         });
-        self.finish()?;
+        Ok(Reading { copy, ready })
+    }
+}
+
+/// Numbers on their way back from the card.
+pub struct Reading {
+    copy: wgpu::Buffer,
+    ready: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
+impl Reading {
+    /// The numbers, or None if they are not here yet.
+    pub fn try_numbers<T: bytemuck::Pod>(&self, gpu: &Gpu) -> Option<Result<Vec<T>, Error>> {
+        if let Err(error) = gpu.device.poll(wgpu::PollType::Poll) {
+            return Some(Err(Error::Failed(error.to_string())));
+        }
+        match self.ready.try_recv() {
+            Ok(result) => Some(self.copied(result)),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(error) => Some(Err(Error::Failed(error.to_string()))),
+        }
+    }
+
+    fn numbers(&self) -> Result<Vec<f32>, Error> {
+        let result = self.ready.recv();
+        self.copied(result.map_err(|error| Error::Failed(error.to_string()))?)
+    }
+
+    fn copied<T: bytemuck::Pod>(
+        &self,
+        result: Result<(), wgpu::BufferAsyncError>,
+    ) -> Result<Vec<T>, Error> {
         let failed = |error: &dyn std::fmt::Display| Error::Failed(error.to_string());
-        receiver
-            .recv()
-            .map_err(|error| failed(&error))?
+        result.map_err(|error| failed(&error))?;
+        let bytes = self
+            .copy
+            .get_mapped_range(..)
             .map_err(|error| failed(&error))?;
-        let bytes = copy.get_mapped_range(..).map_err(|error| failed(&error))?;
         Ok(bytemuck::pod_collect_to_vec(&bytes))
     }
 }

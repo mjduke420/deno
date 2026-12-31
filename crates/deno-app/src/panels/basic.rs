@@ -3,10 +3,10 @@
 use deno_core::settings::{
     MAX_TEMPERATURE, MAX_TINT, MIN_TEMPERATURE, NEUTRAL_TEMPERATURE, ToneSettings,
 };
-use eframe::egui::{CollapsingHeader, RichText, Ui};
+use eframe::egui::Ui;
 
-use crate::slider::{SPACING, Slider};
-use crate::theme;
+use super::{heading, section};
+use crate::slider::Slider;
 
 type Field = fn(&mut ToneSettings) -> &mut f64;
 
@@ -70,29 +70,22 @@ pub const SECTIONS: [(&str, &[Control]); 3] = [
     ),
 ];
 
-/// True if anything changed.
-pub fn show(ui: &mut Ui, tone: &mut ToneSettings) -> bool {
-    let mut changed = false;
-    CollapsingHeader::new(RichText::new("Basic").strong())
-        .default_open(true)
-        .show_unindented(ui, |ui| {
-            ui.spacing_mut().item_spacing = SPACING;
-            for (index, (heading, controls)) in SECTIONS.iter().enumerate() {
-                ui.add_space(if index > 0 { 10.0 } else { 4.0 });
-                ui.label(RichText::new(*heading).size(11.0).color(theme::TEXT_DIM));
-                for control in *controls {
-                    let slider = Slider {
-                        label: control.label,
-                        range: control.low..=control.high,
-                        neutral: control.neutral,
-                        decimals: control.decimals,
-                        signed: control.neutral == 0.0,
-                    };
-                    changed |= slider.show(ui, (control.field)(tone));
-                }
+pub fn show(ui: &mut Ui, tone: &mut ToneSettings) {
+    section(ui, "Basic", true, |ui| {
+        for (name, controls) in SECTIONS {
+            heading(ui, name);
+            for control in controls {
+                let slider = Slider {
+                    label: control.label,
+                    range: control.low..=control.high,
+                    neutral: control.neutral,
+                    decimals: control.decimals,
+                    signed: control.neutral == 0.0,
+                };
+                slider.show(ui, (control.field)(tone));
             }
-        });
-    changed
+        }
+    });
 }
 
 #[cfg(test)]

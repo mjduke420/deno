@@ -54,13 +54,16 @@ pub struct Library {
     questions: VecDeque<Question>,
     /// Photos that were just deleted.
     gone: Option<Gone>,
+    request: Option<Request>,
+    /// Whether settings were copied.
+    pub can_paste: bool,
     /// The last thing that happened, for the line at the bottom.
     pub message: Option<String>,
     /// Set by `--timings`.
     pub scroll: Option<f32>,
 }
 
-type Trash = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+pub type Trash = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
 enum Question {
     RemoveFolder(Node),
@@ -69,6 +72,12 @@ enum Question {
     Kept(Vec<Kept>),
     /// This many photos in the folder were removed from deno before.
     BringBack(PathBuf, usize),
+}
+
+/// For the photos in a menu, but not for the library to do.
+pub enum Request {
+    CopySettings(i64),
+    PasteSettings(Vec<i64>),
 }
 
 pub struct Gone {
@@ -122,12 +131,19 @@ impl Library {
             deleting: None,
             questions: VecDeque::new(),
             gone: None,
+            request: None,
+            can_paste: false,
             message: None,
             scroll: None,
         };
         library.reload_folders();
         library.reload();
         library
+    }
+
+    #[cfg(test)]
+    pub fn with_trash(&mut self, trash: Trash) {
+        self.trash = trash;
     }
 
     // ---------- what is shown ----------
@@ -225,7 +241,7 @@ impl Library {
     }
 
     fn mark_selected(&mut self, mark: Mark) {
-        self.mark(&self.selection.in_order(&self.shown), mark);
+        self.mark(&self.selected(), mark);
     }
 
     // ---------- folders ----------
@@ -411,6 +427,14 @@ impl Library {
         self.gone.take()
     }
 
+    pub fn take_request(&mut self) -> Option<Request> {
+        self.request.take()
+    }
+
+    pub fn selected(&self) -> Vec<i64> {
+        self.selection.in_order(&self.shown)
+    }
+
     fn must_wait(&mut self) -> bool {
         if self.is_busy() {
             self.message = Some("Wait for the scan or delete to finish first".into());
@@ -516,6 +540,10 @@ impl Library {
         });
         match removed {
             Ok(photos) => {
+                self.gone = Some(Gone {
+                    ids: photos.iter().map(|photo| photo.id).collect(),
+                    next: None,
+                });
                 for photo in &photos {
                     thumbnails::discard(&self.folder.join("thumbs"), Path::new(&photo.path));
                 }
@@ -670,7 +698,7 @@ impl Library {
             delete = ui.button("Delete...").on_hover_text("Key Del").clicked();
         });
         if delete {
-            self.ask_to_delete(&self.selection.in_order(&self.shown));
+            self.ask_to_delete(&self.selected());
         }
         if let Some(mark) = chosen {
             self.mark_selected(mark);
@@ -817,7 +845,7 @@ impl Library {
         }
 
         let menu = response.context_menu(|ui| {
-            let ids = self.selection.in_order(&self.shown);
+            let ids = self.selected();
             if ids.is_empty() {
                 ui.close();
                 return;
@@ -844,14 +872,33 @@ impl Library {
 
     /// The marks for these photos, and Delete, in a right-click menu.
     pub fn menu(&mut self, ui: &mut Ui, ids: &[i64]) {
-        let photos: HashMap<i64, &Photo> =
-            self.photos.iter().map(|photo| (photo.id, photo)).collect();
+        // The open photo may have been filtered out of the library.
+        let hidden = match ids {
+            [id] if self.photo(*id).is_none() => self.catalog.photo(*id).ok().flatten(),
+            _ => None,
+        };
+        let photos: HashMap<i64, &Photo> = self
+            .photos
+            .iter()
+            .chain(&hidden)
+            .map(|photo| (photo.id, photo))
+            .collect();
         let photos: Vec<&Photo> = ids
             .iter()
             .filter_map(|id| photos.get(id).copied())
             .collect();
         if let Some(mark) = marks::menu(ui, &photos) {
             self.mark(ids, mark);
+        }
+        ui.separator();
+        if let [id] = ids
+            && ui.button("Copy Settings").clicked()
+        {
+            self.request = Some(Request::CopySettings(*id));
+        }
+        let paste = ui.add_enabled(self.can_paste, egui::Button::new("Paste Settings"));
+        if paste.clicked() {
+            self.request = Some(Request::PasteSettings(ids.to_vec()));
         }
         ui.separator();
         if ui.button("Delete...").clicked() {
@@ -874,7 +921,7 @@ impl Library {
             )
         });
         if context.input(|input| input.key_pressed(Key::Delete)) {
-            self.ask_to_delete(&self.selection.in_order(&self.shown));
+            self.ask_to_delete(&self.selected());
         }
         if all {
             self.selection.all(&self.shown);

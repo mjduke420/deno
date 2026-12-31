@@ -19,5 +19,6 @@ rfd = "0.18"
 wgpu.workspace = true
 
 [dev-dependencies]
-egui_kittest = { version = "0.38", features = ["wgpu"] }
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
+serde_json.workspace = true
 tempfile.workspace = true

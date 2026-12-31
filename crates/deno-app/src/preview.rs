@@ -1,10 +1,11 @@
 //! Renders what the window shows, on the same card that draws the window.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deno_core::settings::{EditState, LensSettings};
-use deno_engine::{Engine, Lens, Photo};
+use deno_engine::{Counting, Engine, Lens, Photo, Tones};
 use deno_gpu::{Error, Gpu};
 use eframe::egui::TextureId;
 use eframe::egui_wgpu::RenderState;
@@ -30,6 +31,9 @@ pub struct Preview {
     /// After the card had no room: when to try again.
     retry: Option<Instant>,
     pub problem: Option<String>,
+    counting: VecDeque<Counting>,
+    /// Of the picture on screen, a frame or so behind it.
+    pub tones: Option<Tones>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -80,6 +84,8 @@ impl Preview {
             moved: Instant::now(),
             retry: None,
             problem: None,
+            counting: VecDeque::new(),
+            tones: None,
         })
     }
 
@@ -89,6 +95,8 @@ impl Preview {
         self.shown = None;
         self.retry = None;
         self.problem = None;
+        self.counting.clear();
+        self.tones = None;
     }
 
     pub fn close(&mut self) {
@@ -97,6 +105,8 @@ impl Preview {
         self.shown = None;
         self.retry = None;
         self.problem = None;
+        self.counting.clear();
+        self.tones = None;
     }
 
     /// The zoom or the window's size changed.
@@ -106,6 +116,31 @@ impl Preview {
 
     /// Bring the picture up to date. Returns when to look again, if it is not finished.
     pub fn update(
+        &mut self,
+        edits: &EditState,
+        wanted: [u32; 2],
+        fitted: [u32; 2],
+    ) -> Option<Duration> {
+        self.receive_tones();
+        let wait = self.update_picture(edits, wanted, fitted);
+        if self.counting.is_empty() {
+            return wait;
+        }
+        let soon = Duration::from_millis(4);
+        Some(wait.map_or(soon, |wait| wait.min(soon)))
+    }
+
+    fn receive_tones(&mut self) {
+        while let Some(counting) = self.counting.front()
+            && let Some(tones) = counting.tones(&self.gpu)
+        {
+            // Without them there is no histogram for a moment, which is no reason to complain.
+            self.tones = tones.ok().or(self.tones.take());
+            self.counting.pop_front();
+        }
+    }
+
+    fn update_picture(
         &mut self,
         edits: &EditState,
         wanted: [u32; 2],
@@ -155,6 +190,7 @@ impl Preview {
     pub fn is_finished(&self, edits: &EditState, wanted: [u32; 2]) -> bool {
         let shown = self.shown.as_ref();
         shown.is_some_and(|shown| shown.size == wanted && shown.edits == *edits)
+            && self.counting.is_empty()
     }
 
     fn render(&mut self, edits: &EditState, size: [u32; 2]) -> Result<(), Error> {
@@ -163,6 +199,8 @@ impl Preview {
             .engine
             .develop(&self.gpu, &straight, &edits.tone, &edits.look)?;
         let texture = self.engine.texture(&self.gpu, &developed)?;
+        self.counting
+            .push_back(self.engine.count_tones(&self.gpu, &developed)?);
         let view = texture.create_view(&Default::default());
         let mut renderer = self.window.renderer.write();
         let (device, filter) = (&self.gpu.device, wgpu::FilterMode::Linear);
