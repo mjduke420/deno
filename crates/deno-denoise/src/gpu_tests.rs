@@ -15,6 +15,10 @@ static CARD: LazyLock<(Gpu, Denoiser)> = LazyLock::new(|| {
     (gpu, denoiser)
 });
 
+/// The first BGP network, kept to test the BGP path.
+static BGP: LazyLock<Denoiser> =
+    LazyLock::new(|| Denoiser::new(&CARD.0, include_bytes!("../tests/data/bgp.weights")).unwrap());
+
 /// BGPP with the heads of a briefly trained network, shaken (see the lab's
 /// `export_bgpp_reference.py`), so that it does more than nothing.
 static BGPP: LazyLock<Denoiser> =
@@ -110,7 +114,7 @@ fn against(denoiser: &Denoiser, bytes: &[u8]) -> (f32, f32) {
 
 #[test]
 fn matches_pytorch() {
-    let (difference, change) = against(&CARD.1, include_bytes!("../tests/data/bgp_reference.bin"));
+    let (difference, change) = against(&BGP, include_bytes!("../tests/data/bgp_reference.bin"));
     assert!(change > 50.0);
     assert!(difference < 0.05, "{difference}");
 }
@@ -119,9 +123,18 @@ fn matches_pytorch() {
 #[test]
 fn tiles_as_the_lab_does() {
     let (difference, change) = against(
-        &CARD.1,
+        &BGP,
         include_bytes!("../tests/data/bgp_tiled_reference.bin"),
     );
+    assert!(change > 50.0);
+    assert!(difference < 0.05, "{difference}");
+}
+
+/// The network deno ships, on a made up image, against PyTorch.
+#[test]
+fn the_shipped_network_matches_pytorch() {
+    let bytes = include_bytes!("../tests/data/shipped_reference.bin");
+    let (difference, change) = against(&CARD.1, bytes);
     assert!(change > 50.0);
     assert!(difference < 0.05, "{difference}");
 }

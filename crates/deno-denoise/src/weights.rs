@@ -361,7 +361,7 @@ mod tests {
         assert_eq!(weights.widths, [32, 64, 96, 128]);
         assert_eq!(weights.offset("unet.enc.0.0.weight"), 0);
         let shipped = Weights::parse(crate::DEFAULT_WEIGHTS).unwrap();
-        assert_eq!(shipped.model, Model::Bgp);
+        assert_eq!(shipped.model, Model::Bgpp { win: 9 });
         let small = encode_model(Model::Bgpp { win: 5 }, 3, &[4, 8], |_, _| 0.0);
         let small = Weights::parse(&small).unwrap();
         assert_eq!(small.model, Model::Bgpp { win: 5 });

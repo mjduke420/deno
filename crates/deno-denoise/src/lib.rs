@@ -22,7 +22,7 @@ pub use denoiser::{Denoiser, Noise, Packed};
 pub use tiling::Tiling;
 
 /// The trained network that ships with deno. Replace the file to use other weights.
-pub const DEFAULT_WEIGHTS: &[u8] = include_bytes!("../weights/bgp.weights");
+pub const DEFAULT_WEIGHTS: &[u8] = include_bytes!("../weights/denoise.weights");
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
