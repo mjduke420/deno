@@ -97,6 +97,7 @@ fn tiny(turn: Turn) -> RawPhoto {
             values: vec![0.3; 40 * 24],
         },
         to_prophoto: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        sensor: None,
     }
 }
 

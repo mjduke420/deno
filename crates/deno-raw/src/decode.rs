@@ -15,6 +15,8 @@ use rayon::prelude::*;
 use crate::Image;
 use crate::cameras;
 use crate::color::{Matrix, apply, camera_to_prophoto, camera_to_srgb};
+use crate::noise::{self, Noise};
+use crate::sensor::{Sensor, pack};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -72,6 +74,8 @@ pub struct RawPhoto {
     pub bayer: Bayer,
     /// From `bayer`'s colours to linear ProPhoto.
     pub to_prophoto: Matrix,
+    /// The values before scaling, for denoising. Only from `read_for_denoise`.
+    pub sensor: Option<Sensor>,
 }
 
 impl RawPhoto {
@@ -86,12 +90,22 @@ impl RawPhoto {
 
 /// Read a RAW file.
 pub fn read(path: &Path) -> Result<RawPhoto, Error> {
+    read_keeping(path, false)
+}
+
+/// Read a RAW file and keep its sensor values for denoising. An error if the photo can't be
+/// denoised.
+pub fn read_for_denoise(path: &Path) -> Result<RawPhoto, Error> {
+    read_keeping(path, true)
+}
+
+fn read_keeping(path: &Path, keep_sensor: bool) -> Result<RawPhoto, Error> {
     let source = RawSource::new(path).map_err(|source| Error::File {
         path: path.to_path_buf(),
         source,
     })?;
     // rawler panics on some damaged files. One bad photo must not take the application down.
-    catch_unwind(AssertUnwindSafe(|| decode(&source)))
+    catch_unwind(AssertUnwindSafe(|| decode(&source, keep_sensor)))
         .unwrap_or_else(|_| Err("the file is damaged".into()))
         .map_err(|reason| Error::Unreadable {
             path: path.to_path_buf(),
@@ -99,7 +113,7 @@ pub fn read(path: &Path) -> Result<RawPhoto, Error> {
         })
 }
 
-fn decode(source: &RawSource) -> Result<RawPhoto, String> {
+fn decode(source: &RawSource, keep_sensor: bool) -> Result<RawPhoto, String> {
     let params = RawDecodeParams::default();
     let text = |error: rawler::RawlerError| error.to_string();
     let decoder = rawler::get_decoder(source).map_err(text)?;
@@ -159,19 +173,86 @@ fn decode(source: &RawSource) -> Result<RawPhoto, String> {
     let to_srgb = published_matrix(&raw)
         .ok_or_else(|| format!("no colour matrix for {}", raw.clean_model))?;
 
+    let turn = turn_from(exif.orientation);
+    let metadata = Metadata {
+        white_balance: balance.map(f64::from),
+        ..metadata_from(&raw, exif, decoder.as_ref())
+    };
+    let pattern = [0, 1].map(|y| [0, 1].map(|x| filter.cfa.color_at(top + y, left + x).min(2)));
+    let frame = [left, top, width, height];
+    let sensor = if keep_sensor {
+        let margin = known.and_then(|camera| camera.margin).filter(|margin| {
+            margin[0] + margin[2] <= raw.width && margin[1] + margin[3] <= raw.height
+        });
+        let place = Place {
+            stride: raw.width,
+            frame,
+            black,
+            margin,
+        };
+        Some(keep(&sensor, place, pattern, balance, gains, metadata.iso)?)
+    } else {
+        None
+    };
+
     Ok(RawPhoto {
-        turn: turn_from(exif.orientation),
-        metadata: Metadata {
-            white_balance: balance.map(f64::from),
-            ..metadata_from(&raw, exif, decoder.as_ref())
-        },
+        turn,
+        metadata,
         bayer: Bayer {
             width,
             height,
-            pattern: [0, 1].map(|y| [0, 1].map(|x| filter.cfa.color_at(top + y, left + x).min(2))),
+            pattern,
             values,
         },
         to_prophoto: camera_to_prophoto(&to_srgb),
+        sensor,
+    })
+}
+
+/// Where the photo lies in the whole sensor.
+struct Place {
+    stride: usize,
+    /// Left, top, width and height, width and height even.
+    frame: [usize; 4],
+    black: [f32; 4],
+    /// The masked margin, if the camera's is known.
+    margin: Option<[usize; 4]>,
+}
+
+/// The sensor values before scaling, and their noise.
+fn keep(
+    sensor: &[f32],
+    place: Place,
+    pattern: [[usize; 2]; 2],
+    balance: [f32; 3],
+    gains: [f32; 3],
+    iso: Option<f64>,
+) -> Result<Sensor, String> {
+    // The network takes red at the top left. Other layouts would need the frame moved.
+    if pattern != [[0, 1], [1, 2]] {
+        return Err("only photos with red at the top left can be denoised".into());
+    }
+    let iso = iso.ok_or("the file does not say its ISO, which denoising needs")?;
+    let (a, table_b) = noise::from_table(iso);
+    let [left, top, width, height] = place.frame;
+    // Read noise changes from shot to shot (the R8 has more than one mode), so it is measured
+    // from the masked margin where that is known. Elsewhere the table's is the best there is,
+    // though it is the R8's and for its usual mode only.
+    let (b, measured) = match place.margin {
+        Some(margin) => (
+            noise::from_margin(sensor, place.stride, margin, [top, left]),
+            true,
+        ),
+        None => (table_b, false),
+    };
+    let colours = [0, 1, 1, 2];
+    Ok(Sensor {
+        width: width / 2,
+        height: height / 2,
+        packed: pack(sensor, place.stride, place.frame, place.black),
+        gains: colours.map(|colour| gains[colour]),
+        balance: colours.map(|colour| balance[colour] / balance[1]),
+        noise: Noise { a, b, measured },
     })
 }
 
@@ -325,6 +406,7 @@ mod tests {
                 values: vec![0.2, 0.5, 0.7, 0.4],
             },
             to_prophoto: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            sensor: None,
         };
         let [red, green, blue] = photo.half_size().pixels[0];
         assert_eq!((red, blue), (0.5, 0.7));
