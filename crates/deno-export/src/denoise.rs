@@ -12,9 +12,18 @@ use sha2::{Digest, Sha256};
 use crate::Error;
 use crate::cache::{self, Made};
 
-/// Names the weights in the cache files, so that new weights make new results.
-static WEIGHTS: LazyLock<[u8; 32]> =
-    LazyLock::new(|| Sha256::digest(deno_denoise::DEFAULT_WEIGHTS).into());
+/// How the denoiser cuts a photo into tiles. Bump it when the tiling changes, so that results
+/// made the old way are made again.
+const TILING: &[u8] = b"tiling 2: 32 px halo, tiles on the 16 px grid";
+
+/// Names the weights and the tiling in the cache files, so that new weights make new results.
+static WEIGHTS: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    Sha256::new()
+        .chain_update(deno_denoise::DEFAULT_WEIGHTS)
+        .chain_update(TILING)
+        .finalize()
+        .into()
+});
 
 /// The photo's packed sensor values at full strength (see `Sensor::packed`), from `cache` if
 /// it holds them, else from the network, then kept in `cache` (see
