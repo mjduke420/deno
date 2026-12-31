@@ -2,5 +2,6 @@
 
 pub mod catalog;
 pub mod formats;
+pub mod lightroom;
 pub mod presets;
 pub mod settings;

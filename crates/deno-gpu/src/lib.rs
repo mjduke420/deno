@@ -123,7 +123,7 @@ impl Gpu {
         self.filled(
             label,
             bytemuck::cast_slice(values),
-            wgpu::BufferUsages::STORAGE,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         )
     }
 

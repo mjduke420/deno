@@ -36,8 +36,13 @@ pub(crate) static PROFILE: LazyLock<Profile> = LazyLock::new(|| {
 impl Profile {
     /// All of a table's numbers, last axis first.
     pub fn table(&self, name: &str) -> &[f32] {
-        let place = &self.index[name];
-        &self.numbers[place.start..][..place.shape.iter().product()]
+        self.find(name)
+            .unwrap_or_else(|| panic!("profile.bin has no {name}"))
+    }
+
+    pub fn find(&self, name: &str) -> Option<&[f32]> {
+        let place = self.index.get(name)?;
+        Some(&self.numbers[place.start..][..place.shape.iter().product()])
     }
 
     pub fn number(&self, name: &str) -> f64 {

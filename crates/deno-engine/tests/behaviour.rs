@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{CARD, develop};
-use deno_core::settings::{Curve, EditState, LookSettings, ToneSettings};
-use deno_engine::{Photo, Stage};
+use common::{CARD, correct_lens, develop, upload};
+use deno_core::settings::{Curve, EditState, LensSettings, LookSettings, ToneSettings};
+use deno_engine::{Lens, Photo, Stage};
 
 const SIZE: usize = 8;
 
@@ -14,9 +14,7 @@ fn flat(color: [f32; 3], edits: &EditState) -> [f32; 3] {
     let values = color.repeat(SIZE * SIZE);
     let out = develop(
         Stage::Finished,
-        SIZE,
-        SIZE,
-        &values,
+        &upload(SIZE, SIZE, 1.0, &values),
         &edits.tone,
         &edits.look,
     );
@@ -309,9 +307,7 @@ fn clarity_deepens_an_edge_and_leaves_flat_areas_alone() {
         };
         let out = develop(
             Stage::Finished,
-            width,
-            height,
-            &values,
+            &upload(width, height, 1.0, &values),
             &tone,
             &LookSettings::default(),
         );
@@ -364,17 +360,13 @@ fn a_preview_predicts_the_export() {
     };
     let export = halved(&develop(
         Stage::Finished,
-        width,
-        height,
-        &scene,
+        &upload(width, height, 1.0, &scene),
         &tone,
         &look,
     ));
     let preview = develop(
         Stage::Finished,
-        width / 2,
-        height / 2,
-        &halved(&scene),
+        &upload(width / 2, height / 2, 0.5, &halved(&scene)),
         &tone,
         &look,
     );
@@ -393,6 +385,7 @@ fn a_photo_too_large_for_the_card_is_an_error_not_a_crash() {
     let huge = Photo {
         width: 60_000,
         height: 60_000,
+        scale: 1.0,
         pixels: pixels.clone(),
     };
     let edits = EditState::default();
@@ -405,10 +398,199 @@ fn a_photo_too_large_for_the_card_is_an_error_not_a_crash() {
     let small = Photo {
         width: SIZE as u32,
         height: SIZE as u32,
+        scale: 1.0,
         pixels,
     };
     let developed = engine
         .develop(gpu, &small, &edits.tone, &edits.look)
         .unwrap();
     assert!(gpu.read(&developed.pixels).unwrap()[0] > 0.3);
+}
+
+// ---------- detail ----------
+
+/// Repeatable noise, about -1..1.
+fn noise(count: usize) -> Vec<f32> {
+    let mut state = 0x2545_f491_u32;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    (0..count).map(|_| next()).collect()
+}
+
+fn deviation(values: &[f32]) -> f32 {
+    let mean = values.iter().sum::<f32>() / values.len() as f32;
+    (values
+        .iter()
+        .map(|value| (value - mean).powi(2))
+        .sum::<f32>()
+        / values.len() as f32)
+        .sqrt()
+}
+
+#[test]
+fn sharpening_steepens_edges_and_masking_spares_flat_areas() {
+    let side = 64;
+    let grain = noise(side * side);
+    let values: Vec<f32> = (0..side * side)
+        .flat_map(|n| [if n % side < 32 { 0.08 } else { 0.25 } * (1.0 + 0.04 * grain[n]); 3])
+        .collect();
+    let photo = upload(side, side, 1.0, &values);
+    let measure = |amount, masking| {
+        let look = LookSettings {
+            sharpen_amount: amount,
+            sharpen_masking: masking,
+            ..Default::default()
+        };
+        let out = develop(Stage::Finished, &photo, &ToneSettings::default(), &look);
+        let at = |x: usize, y: usize| out[(y * side + x) * 3 + 1];
+        let step: f32 = (0..side).map(|y| at(32, y) - at(31, y)).sum();
+        let flat: Vec<f32> = (0..side)
+            .flat_map(|y| (5..25).map(move |x| (x, y)))
+            .map(|(x, y)| at(x, y))
+            .collect();
+        (step, deviation(&flat))
+    };
+    let (soft, sharp, masked) = (measure(0.0, 0.0), measure(80.0, 0.0), measure(80.0, 80.0));
+    assert!(sharp.0 > soft.0 && masked.0 > soft.0);
+    assert!(sharp.1 > 1.2 * soft.1 && masked.1 < 1.05 * soft.1);
+}
+
+fn colour_noise_reduced(side: usize, values: &[f32]) -> Vec<f32> {
+    let photo = upload(side, side, 1.0, values);
+    let edits = EditState::default();
+    develop(Stage::ColorNoise, &photo, &edits.tone, &edits.look)
+}
+
+#[test]
+fn colour_noise_goes_and_brightness_stays() {
+    let side = 96;
+    let values: Vec<f32> = noise(side * side * 3)
+        .iter()
+        .map(|value| 0.2 + 0.035 * value)
+        .collect();
+    let out = colour_noise_reduced(side, &values);
+    let color =
+        |values: &[f32]| deviation(&values.chunks(3).map(|p| p[0] - p[2]).collect::<Vec<_>>());
+    let brightness = |values: &[f32]| {
+        deviation(
+            &values
+                .chunks(3)
+                .map(|p| 0.288 * p[0].sqrt() + 0.712 * p[1].sqrt())
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert!(color(&out) < 0.4 * color(&values));
+    assert!((brightness(&out) / brightness(&values) - 1.0).abs() < 0.01);
+}
+
+#[test]
+fn colour_noise_reduction_keeps_colour_edges() {
+    let side = 64;
+    let values: Vec<f32> = (0..side * side)
+        .flat_map(|n| {
+            if n % side < 32 {
+                [0.4, 0.1, 0.1]
+            } else {
+                [0.1, 0.15, 0.4]
+            }
+        })
+        .collect();
+    for (before, after) in values.iter().zip(colour_noise_reduced(side, &values)) {
+        assert!((before - after).abs() < 0.06, "{before} became {after}");
+    }
+}
+
+// ---------- lens ----------
+
+fn lens_applied(
+    width: usize,
+    height: usize,
+    scale: f64,
+    values: &[f32],
+    lens: &Lens,
+    settings: &LensSettings,
+) -> Vec<f32> {
+    let photo = upload(width, height, scale, values);
+    CARD.0
+        .read(&correct_lens(&photo, lens, settings).pixels)
+        .unwrap()
+}
+
+#[test]
+fn an_unknown_lens_and_untouched_sliders_change_nothing() {
+    let values = noise(40 * 30 * 3);
+    let out = lens_applied(
+        40,
+        30,
+        1.0,
+        &values,
+        &Lens::default(),
+        &LensSettings::default(),
+    );
+    assert_eq!(out, values);
+}
+
+#[test]
+fn a_known_lens_gets_its_corners_brightened_unless_switched_off() {
+    let lens = Lens {
+        model: Some("RF50mm F1.8 STM".into()),
+        focal_length_mm: Some(50.0),
+        aperture: Some(1.8),
+    };
+    let values = vec![0.3; 90 * 60 * 3];
+    let out = lens_applied(90, 60, 1.0, &values, &lens, &LensSettings::default());
+    let middle = (30 * 90 + 45) * 3;
+    assert!(
+        (out[middle] - 0.3).abs() < 0.001 && out[0] > 0.33,
+        "{} {}",
+        out[middle],
+        out[0]
+    );
+    let off = LensSettings {
+        use_profile: false,
+        ..Default::default()
+    };
+    assert_eq!(lens_applied(90, 60, 1.0, &values, &lens, &off), values);
+}
+
+#[test]
+fn the_vignetting_slider_moves_corners_and_not_the_middle() {
+    let values = vec![0.5; 64 * 64 * 3];
+    let corner_and_middle = |vignetting| {
+        let settings = LensSettings {
+            vignetting,
+            ..Default::default()
+        };
+        let out = lens_applied(64, 64, 1.0, &values, &Lens::default(), &settings);
+        assert!(out.iter().all(|value| *value >= 0.0));
+        (out[(2 * 64 + 2) * 3], out[(32 * 64 + 32) * 3])
+    };
+    let (dark, bright) = (corner_and_middle(-100.0), corner_and_middle(100.0));
+    assert!(dark.0 < 0.5 && bright.0 > 0.5);
+    assert!((dark.1 - 0.5).abs() < 1e-4 && (bright.1 - 0.5).abs() < 1e-4);
+}
+
+/// The shift is in pixels of the full photo, so a preview at half size needs half of it.
+#[test]
+fn removing_colour_fringes_moves_red_and_blue_apart_and_shrinks_with_the_preview() {
+    let (width, height) = (200, 100);
+    let ramp: Vec<f32> = (0..width * height)
+        .flat_map(|n| [(n % width) as f32 / width as f32; 3])
+        .collect();
+    let settings = LensSettings {
+        remove_chromatic_aberration: true,
+        ..Default::default()
+    };
+    let shifts = |scale| {
+        let out = lens_applied(width, height, scale, &ramp, &Lens::default(), &settings);
+        let i = (50 * width + 180) * 3;
+        [0, 1, 2].map(|channel| out[i + channel] - ramp[i + channel])
+    };
+    let (full, half) = (shifts(1.0), shifts(0.5));
+    assert!(full[0] < 0.0 && full[1] == 0.0 && full[2] > 0.0, "{full:?}");
+    assert!((half[0] * 2.0 / full[0] - 1.0).abs() < 0.05);
 }

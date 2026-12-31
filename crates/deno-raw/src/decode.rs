@@ -47,6 +47,8 @@ pub struct Metadata {
     /// Seconds.
     pub shutter_speed: Option<f64>,
     pub focal_length_mm: Option<f64>,
+    /// The camera's gains for red, green and blue.
+    pub white_balance: [f64; 3],
     /// "2026:07:20 14:03:59", as in the file.
     pub captured_at: Option<String>,
 }
@@ -69,6 +71,16 @@ pub struct RawPhoto {
     pub bayer: Bayer,
     /// From `bayer`'s colours to linear ProPhoto.
     pub to_prophoto: Matrix,
+}
+
+impl RawPhoto {
+    /// Width and height of the photo once it is upright.
+    pub fn size(&self) -> (usize, usize) {
+        match self.turn {
+            Turn::None | Turn::Half => (self.bayer.width, self.bayer.height),
+            Turn::Left | Turn::Right => (self.bayer.height, self.bayer.width),
+        }
+    }
 }
 
 /// Read a RAW file.
@@ -168,6 +180,7 @@ fn decode(source: &RawSource) -> Result<RawPhoto, String> {
             camera_model: raw.clean_model.clone(),
             lens_model,
             iso: iso.map(f64::from),
+            white_balance: balance.map(f64::from),
             aperture: number(exif.fnumber),
             shutter_speed: number(exif.exposure_time),
             focal_length_mm: number(exif.focal_length),

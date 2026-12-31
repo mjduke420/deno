@@ -1,6 +1,6 @@
 # Plan: deno in Rust
 
-Status: steps 1 to 6 done on 2026-12-30. Next: step 7. Written 2026-12-30.
+Status: steps 1 to 8 done on 2026-12-30, and Mat is happy with the quality. Next: step 9. Written 2026-12-30.
 
 The Python version is frozen: no new features go into it, and everything new is Rust only.
 
@@ -114,6 +114,7 @@ Layout, as a workspace like Fader:
     crates/deno-core     settings, catalog, scanning, import, Lightroom settings (no GPU, no window)
     crates/deno-raw      decode and demosaic
     crates/deno-engine   the WGSL render chain, detail, lens corrections
+    crates/deno-export   from a RAW file and its edits to a finished JPEG
     crates/deno-denoise  ONNX, tiling, cache
     crates/deno-app      the egui window
     crates/deno-cli      render a photo to a file, for tests and comparisons
@@ -191,21 +192,32 @@ Test: `cargo test -p deno-engine -- --include-ignored`
 Measured on the 3090: too little to notice, still 1.7 ms at 1920x1280 and 25 ms at 24 megapixels.
 Depends on: 5
 
-### Step 7: Detail and lens corrections
-Files: `shaders/{sharpen,color_noise,lens}.wgsl`, `crates/deno-engine/src/lens.rs`
+### Step 7: Detail and lens corrections (done: full size matches to 0.01/255)
+Files: `shaders/{detail,lens}.wgsl`, `crates/deno-engine/src/{detail,lens}.rs`
 Do: port `detail.py`, `lens_profile.py` and the manual controls in `lens_correction.py`, including bicubic resampling and pixel scaling, so
 the preview matches the export.
 Acceptance: full-size render within 2/255 mean of the reference, demosaic taken from the reference;
 preview against shrunken export within the limit the Python test uses.
 Test: `cargo test -p deno-engine -- --include-ignored`
+Measured on the 3090, every slider in use: 8 ms at 1920x1280, 81 ms at 24 megapixels.
 Depends on: 6
 
-### Step 8: Export from the command line
-Files: `crates/deno-core/src/export.rs`, `crates/deno-cli/src/main.rs`
-Do: full-size JPEG, 4:4:4, sRGB profile, camera tags, orientation set to upright.
-Acceptance: `deno-cli export IMG_6870.CR3 --settings-from IMG_6870.jpg` scores within 0.2 of the
-Python export against Lightroom's file (Python scores 3.4); tags show EOS R8.
-Test: `cargo test -p deno-cli -- --include-ignored`
+### Step 8: Export from the command line (done; Mat approved the quality)
+Files: `crates/deno-export/`, `crates/deno-core/src/lightroom.rs`, `crates/deno-cli/src/main.rs`
+Do: full-size JPEG, 4:4:4, sRGB profile, camera tags, orientation set to upright. Reads the settings
+from a Lightroom JPEG or .xmp. A photo with AI denoise on is refused until step 14 exists.
+Acceptance: `deno-cli export IMG_6870.CR3 out.jpg --settings-from IMG_6870.jpg` scores within 0.2 of
+the Python export against Lightroom's file; tags show EOS R8.
+Test: `cargo test -p deno-export -- --include-ignored`
+Measured, distance from Lightroom (delta E, lower is better):
+- IMG_6870: Rust 3.40, Python 3.39.
+- 22 more of Mat's Lightroom exports: medians 4.23 against 4.19 up to ISO 3200 (12 photos), 1.03
+  against 1.06 at ISO 5000 to 10000 (7), 1.58 against 1.64 at ISO 12800 and 16000 (3).
+- Rust and Python differ from each other by up to 0.7 of a level at 1500 px up to ISO 2500, and by up
+  to 5.7 at ISO 16000 and above. That comes from the demosaic, not the engine. There is no usable
+  Lightroom export above ISO 16000 to say which is closer there.
+Speed: read 0.25 s, render 0.36 s, JPEG 0.4 s. It needs about 4 GB on the card, so it fails with "out
+of memory" while a language model fills it. Python falls back to the CPU; Rust has no such fallback.
 Depends on: 4, 7. **Decision point:** if quality is not there, stop before building the window.
 
 ### Step 9: Window with one photo

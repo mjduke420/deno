@@ -7,13 +7,19 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use deno_core::lightroom;
+use deno_core::settings::EditState;
+use deno_export::Renderer;
 use deno_gpu::Gpu;
 use deno_raw::{Demosaicer, Image, RawPhoto};
 
 const USAGE: &str = "\
 deno-cli info <photo>               what the file says about the shot
 deno-cli half <photo> <out.png>     the undeveloped photo at half size, for a look
-deno-cli demosaic <photo> <out.npy>  the undeveloped photo at full size, for tools/demosaic_sheet.py";
+deno-cli demosaic <photo> <out.npy>  the undeveloped photo at full size, for tools/demosaic_sheet.py
+deno-cli export <photo> <out.jpg> [--settings-from <jpg or xmp>] [--quality <1 to 100>]
+                                    the finished photo, with a Lightroom file's settings if given";
+const DEFAULT_QUALITY: u8 = 95;
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -22,10 +28,11 @@ fn main() -> ExitCode {
         ["info", photo] => info(Path::new(photo)),
         ["half", photo, out] => half(Path::new(photo), Path::new(out)),
         ["demosaic", photo, out] => demosaic(Path::new(photo), Path::new(out)),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        ["export", photo, out, ref options @ ..] => match ExportOptions::parse(options) {
+            Some(options) => export(Path::new(photo), Path::new(out), &options),
+            None => return usage(),
+        },
+        _ => return usage(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -34,6 +41,76 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
+struct ExportOptions<'a> {
+    settings_from: Option<&'a Path>,
+    quality: u8,
+}
+
+impl<'a> ExportOptions<'a> {
+    fn parse(options: &[&'a str]) -> Option<Self> {
+        let mut found = Self {
+            settings_from: None,
+            quality: DEFAULT_QUALITY,
+        };
+        let (pairs, []) = options.as_chunks() else {
+            return None;
+        };
+        for pair in pairs {
+            match *pair {
+                ["--settings-from", file] => found.settings_from = Some(Path::new(file)),
+                ["--quality", value] => {
+                    let quality = value.parse().ok();
+                    found.quality = quality.filter(|quality| (1..=100).contains(quality))?;
+                }
+                _ => return None,
+            }
+        }
+        Some(found)
+    }
+}
+
+fn export(photo: &Path, out: &Path, options: &ExportOptions) -> Result<(), Box<dyn Error>> {
+    if out.exists() {
+        return Err(format!("{}: already exists", out.display()).into());
+    }
+    let raw = read(photo)?;
+    let edits = match options.settings_from {
+        None => EditState::default(),
+        Some(file) => {
+            let settings = lightroom::read(file)
+                .map_err(|error| format!("{}: {error}", file.display()))?
+                .ok_or_else(|| format!("{}: no Lightroom settings in it", file.display()))?;
+            if !settings.not_supported.is_empty() {
+                println!("left out: {}", settings.not_supported.join(", "));
+            }
+            settings.edits_for(raw.metadata.white_balance)
+        }
+    };
+    let renderer = Renderer::new()?;
+    let start = Instant::now();
+    let finished = renderer.render(&raw, &edits)?;
+    println!(
+        "rendered in {} ms on {}",
+        start.elapsed().as_millis(),
+        renderer.gpu.name
+    );
+    let start = Instant::now();
+    let file = deno_export::jpeg(&finished, options.quality, &raw.metadata)?;
+    println!(
+        "made a JPEG of {} kB in {} ms",
+        file.len() / 1000,
+        start.elapsed().as_millis()
+    );
+    let mut target = create(out)?;
+    target.write_all(&file)?;
+    Ok(target.flush()?)
 }
 
 fn read(photo: &Path) -> Result<RawPhoto, deno_raw::Error> {

@@ -8,6 +8,7 @@
 struct Settings {
     size: vec2<i32>,
     red: vec2<i32>, // place of red in the two by two pattern; blue is diagonally across
+    place: vec3<i32>, // where the first pixel goes, and how far on each next one across and down
     to_prophoto: mat3x3<f32>,
 }
 
@@ -171,7 +172,7 @@ fn finish(@builtin(global_invocation_id) id: vec3<u32>) {
         color.b = known(p, false);
     }
     color = clamp(settings.to_prophoto * color, vec3(0.0), vec3(1.0));
-    let start = at(p) * 3u;
+    let start = u32(settings.place.x + dot(p, settings.place.yz)) * 3u;
     result[start] = color.r;
     result[start + 1u] = color.g;
     result[start + 2u] = color.b;

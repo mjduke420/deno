@@ -11,6 +11,10 @@ use serde_json::{Map, Value};
 pub const DEFAULT_DENOISE_AMOUNT: f64 = 0.75;
 /// White balance at which the sliders do nothing, in Kelvin.
 pub const NEUTRAL_TEMPERATURE: f64 = 5500.0;
+pub const MIN_TEMPERATURE: f64 = 2000.0;
+pub const MAX_TEMPERATURE: f64 = 12000.0;
+/// Either way.
+pub const MAX_TINT: f64 = 150.0;
 
 /// The Python version's first engine. Not carried over to Rust.
 pub const ENGINE_LEGACY: i64 = 1;

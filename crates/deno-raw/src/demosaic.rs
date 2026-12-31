@@ -1,6 +1,6 @@
 use deno_gpu::{Error, Gpu, Kernel, Pass};
 
-use crate::{Image, RawPhoto};
+use crate::{Image, RawPhoto, Turn};
 
 /// Turns what the sensor saw into a full-size photo, on the graphics card.
 pub struct Demosaicer {
@@ -13,6 +13,7 @@ pub struct Demosaicer {
 struct Settings {
     size: [i32; 2],
     red: [i32; 2],
+    place: [i32; 4],
     to_prophoto: [[f32; 4]; 3],
 }
 
@@ -24,8 +25,8 @@ impl Demosaicer {
         })
     }
 
-    /// The photo in linear ProPhoto, three numbers per pixel, as the sensor lay: not turned
-    /// upright yet. It stays on the card.
+    /// The photo in linear ProPhoto, three numbers per pixel, upright: see
+    /// [`RawPhoto::size`]. It stays on the card.
     pub fn run(&self, gpu: &Gpu, photo: &RawPhoto) -> Result<wgpu::Buffer, Error> {
         let bayer = &photo.bayer;
         let (width, height) = (bayer.width as u32, bayer.height as u32);
@@ -45,6 +46,7 @@ impl Demosaicer {
         let settings = Settings {
             size: [width as i32, height as i32],
             red: [red.0 as i32, red.1 as i32],
+            place: place(photo.turn, width as i32, height as i32),
             to_prophoto: [0, 1, 2]
                 .map(|column| [matrix[0][column], matrix[1][column], matrix[2][column], 0.0]),
         };
@@ -88,15 +90,26 @@ impl Demosaicer {
         })
     }
 
-    /// The same, upright and in ordinary memory.
+    /// The same in ordinary memory.
     pub fn image(&self, gpu: &Gpu, photo: &RawPhoto) -> Result<Image, Error> {
         let values = gpu.read(&self.run(gpu, photo)?)?;
-        let image = Image {
-            width: photo.bayer.width,
-            height: photo.bayer.height,
+        let (width, height) = photo.size();
+        Ok(Image {
+            width,
+            height,
             pixels: values.as_chunks().0.to_vec(),
-        };
-        Ok(image.turned(photo.turn))
+        })
+    }
+}
+
+/// Where a photo's first pixel goes once it is upright, and the steps from there for the next
+/// one across and down. See `Image::turned`.
+fn place(turn: Turn, width: i32, height: i32) -> [i32; 4] {
+    match turn {
+        Turn::None => [0, 1, width, 0],
+        Turn::Half => [width * height - 1, -1, -width, 0],
+        Turn::Left => [(width - 1) * height, -height, 1, 0],
+        Turn::Right => [height - 1, height, -1, 0],
     }
 }
 
@@ -105,7 +118,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
-    use crate::{Bayer, Metadata, Turn};
+    use crate::{Bayer, Metadata};
 
     /// One for all tests, as in the application: the driver has crashed on several being
     /// opened and closed at once.
@@ -182,5 +195,29 @@ mod tests {
         // The corner pixels have nothing beyond them to go by.
         let everywhere = worst_error(0, waves);
         assert!(everywhere < 0.03, "{everywhere}");
+    }
+
+    #[test]
+    fn photos_come_out_upright() {
+        let (gpu, demosaicer) = &*CARD;
+        let mut photo = RawPhoto {
+            metadata: Metadata::default(),
+            turn: Turn::None,
+            bayer: Bayer {
+                width: 14,
+                height: 10,
+                pattern: [[0, 1], [1, 2]],
+                values: (0..140).map(|n| (n * 37 % 101) as f32 / 101.0).collect(),
+            },
+            to_prophoto: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        };
+        let flat = demosaicer.image(gpu, &photo).unwrap();
+        for turn in [Turn::Half, Turn::Left, Turn::Right] {
+            photo.turn = turn;
+            assert_eq!(
+                demosaicer.image(gpu, &photo).unwrap(),
+                flat.clone().turned(turn)
+            );
+        }
     }
 }

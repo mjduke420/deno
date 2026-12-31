@@ -4,18 +4,21 @@
 //! `tests/against_python.rs`. One implementation renders both preview and export, so the two
 //! can't drift apart. Works in linear ProPhoto, which is wide enough that a red rose is not
 //! clipped before its first adjustment; sRGB only happens at the very end.
-//!
-//! Still to come (step 7 of the plan): sharpening, colour noise and lens corrections.
 
 mod color;
 mod curves;
+mod detail;
 mod grading;
+mod lens;
 mod profile;
 
-use deno_core::settings::{LookSettings, ToneSettings};
+use deno_core::settings::{LensSettings, LookSettings, ToneSettings};
 use deno_gpu::{Error, Gpu, Kernel, Pass};
 use wgpu::Buffer;
 
+use detail::{Noise, Sharpen};
+use lens::Corrector;
+pub use lens::Lens;
 use profile::PROFILE;
 
 /// Long edge of the reduced copy that neighbourhood steps work on.
@@ -31,16 +34,20 @@ const TEXTURE_STRENGTH: f64 = 0.7;
 pub struct Photo {
     pub width: u32,
     pub height: u32,
+    /// Size compared with the photo as taken: 1 is full size. For what is measured in pixels.
+    pub scale: f64,
     pub pixels: Buffer,
 }
 
 /// Where to stop, for comparing one part of the engine at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
+    ColorNoise,
     Profile,
     Clarity,
     Texture,
     Curves,
+    Color,
     Finished,
 }
 
@@ -55,6 +62,9 @@ pub struct Engine {
     move_regions: Kernel,
     local_contrast: Kernel,
     camera: Buffer,
+    clean_colors: [Kernel; 4],
+    sharpen: [Kernel; 3],
+    lens: Corrector,
 }
 
 /// Mirrors `Settings` in tone.wgsl.
@@ -95,7 +105,13 @@ impl Engine {
             &[COMMON, include_str!("shaders/around.wgsl")].concat(),
             ["reduce", "blur", "follow", "move_regions", "local_contrast"],
         )?;
+        const DETAIL: &str = include_str!("shaders/detail.wgsl");
+        let clean_colors = ["noise_across", "noise_down", "slopes_across", "clean"];
+        let sharpen = ["blur_across", "blur_down", "sharpen_edges"];
         Ok(Self {
+            clean_colors: gpu.kernels(&[COMMON, DETAIL].concat(), clean_colors)?,
+            sharpen: gpu.kernels(&[COMMON, DETAIL].concat(), sharpen)?,
+            lens: Corrector::new(gpu)?,
             open,
             apply_curves,
             finish,
@@ -107,6 +123,18 @@ impl Engine {
             local_contrast,
             camera: gpu.checked(|| gpu.upload("camera profile", PROFILE.table("lut")))?,
         })
+    }
+
+    /// Undo what the lens did, and apply the lens sliders. Comes before [`Engine::develop`], and
+    /// apart from it so that the result can be kept while other sliders move.
+    pub fn correct_lens(
+        &self,
+        gpu: &Gpu,
+        photo: &Photo,
+        lens: &Lens,
+        settings: &LensSettings,
+    ) -> Result<Photo, Error> {
+        self.lens.correct(gpu, photo, lens, settings)
     }
 
     /// Linear ProPhoto in, finished sRGB out, gamma encoded and 0..1. `photo` is left as it is.
@@ -139,6 +167,17 @@ impl Engine {
                 curves: gpu.upload("curves", &curves::all(tone, look)),
                 passes: Vec::new(),
             };
+            let source = match Noise::new(look, photo) {
+                Some(noise) => job.clean_colors(&photo.pixels, &noise),
+                None => photo.pixels.clone(),
+            };
+            if stage == Stage::ColorNoise {
+                gpu.run(&job.passes);
+                return Photo {
+                    pixels: source,
+                    ..*photo
+                };
+            }
             let settings = gpu.uniform(
                 "tone settings",
                 &Settings {
@@ -154,7 +193,7 @@ impl Engine {
                 job.size,
                 [
                     (0, &settings),
-                    (1, &photo.pixels),
+                    (1, &source),
                     (2, &job.photo.clone()),
                     (3, &self.camera),
                 ],
@@ -183,7 +222,7 @@ impl Engine {
                     ],
                 );
             }
-            if stage >= Stage::Finished {
+            if stage >= Stage::Color {
                 let photo = job.photo.clone();
                 if let Some(colors) = grading::colors(tone, look) {
                     let colors = gpu.uniform("colour settings", &colors);
@@ -192,6 +231,11 @@ impl Engine {
                 } else {
                     job.add(&self.finish, job.size, [(0, &settings), (2, &photo)]);
                 }
+            }
+            if stage >= Stage::Finished
+                && let Some(sharpen) = Sharpen::new(look, photo)
+            {
+                job.sharpen(&sharpen);
             }
             gpu.run(&job.passes);
             Photo {
@@ -227,6 +271,57 @@ impl<'a> Job<'a> {
             width: size[0],
             height: size[1],
         });
+    }
+
+    /// Returns where the result will be.
+    fn clean_colors(&mut self, photo: &Buffer, noise: &Noise) -> Buffer {
+        let count = self.size[0] as usize * self.size[1] as usize;
+        let buffers = [
+            self.gpu.uniform("colour noise", noise),
+            photo.clone(),
+            self.gpu.numbers("colour noise, averages", count * 8),
+            self.gpu.numbers("colour noise, slopes", count * 4),
+            self.gpu.numbers("colour noise, kept", count),
+            self.gpu.numbers("colour noise, result", count * 3),
+        ];
+        let uses: [&[usize]; 4] = [&[0, 1, 2], &[0, 2, 3, 4], &[0, 2, 3], &[0, 1, 2, 4, 5]];
+        for (kernel, uses) in self.engine.clean_colors.iter().zip(uses) {
+            self.passes.push(Pass {
+                kernel,
+                buffers: uses
+                    .iter()
+                    .map(|&n| (n as u32, buffers[n].clone()))
+                    .collect(),
+                width: self.size[0],
+                height: self.size[1],
+            });
+        }
+        let [.., result] = buffers;
+        result
+    }
+
+    fn sharpen(&mut self, sharpen: &Sharpen) {
+        let count = self.size[0] as usize * self.size[1] as usize * 2;
+        let settings = self.gpu.uniform("sharpening", sharpen);
+        let [across, down] =
+            ["blurred across", "blurred"].map(|name| self.gpu.numbers(name, count));
+        let photo = self.photo.clone();
+        let [blur_across, blur_down, sharpen_edges] = &self.engine.sharpen;
+        self.add(
+            blur_across,
+            self.size,
+            [(6, &settings), (7, &photo), (9, &across)],
+        );
+        self.add(
+            blur_down,
+            self.size,
+            [(6, &settings), (8, &across), (9, &down)],
+        );
+        self.add(
+            sharpen_edges,
+            self.size,
+            [(6, &settings), (7, &photo), (8, &down)],
+        );
     }
 
     fn move_regions(&mut self) {
