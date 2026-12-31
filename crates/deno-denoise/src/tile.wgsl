@@ -93,7 +93,12 @@ fn blend(@builtin(global_invocation_id) id: vec3<u32>) {
         * along(id.y, tile.span.y, (e & 4u) != 0u, (e & 8u) != 0u);
     let source = id.y * tile.size.x + id.x;
     let area = pixels(tile.size);
-    let y = vec4(colour[source], colour[source + area], colour[source + 2u * area], colour[source + 3u * area]);
+    let y = vec4(
+        colour[source],
+        colour[source + area],
+        colour[source + 2u * area],
+        colour[source + 3u * area],
+    );
     let x = y * COLOUR / tile.balance;
     let to = u32(bordered.y) * tile.photo.x + u32(bordered.x);
     for (var c = 0u; c < 4u; c++) {

@@ -116,7 +116,8 @@ fn coefficients(@builtin(global_invocation_id) id: vec3<u32>) {
             let coefficient = DCT[u * 4u] * rows[v] + DCT[u * 4u + 1u] * rows[4u + v]
                 + DCT[u * 4u + 2u] * rows[8u + v] + DCT[u * 4u + 3u] * rows[12u + v];
             let channel = c * 16u + k;
-            result[channel * area + p * windows.x + q] = coefficient * other[channel * w * h + gain_at];
+            let gain = other[channel * w * h + gain_at];
+            result[channel * area + p * windows.x + q] = coefficient * gain;
         }
     }
 }
