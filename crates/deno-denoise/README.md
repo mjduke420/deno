@@ -4,7 +4,9 @@ Takes the noise out of a RAW photo before it is demosaiced, on the graphics card
 the lab's BGP network ("bounded gain pyramid") to WGSL compute shaders, and of its variant BGPP
 ("bounded gain pyramid with a pilot").
 
-Export uses it for photos with denoise on (see "How it plugs in" below). The app does not yet.
+Export and the Develop view use it for photos with denoise on (see "How it plugs in" below). In
+Develop the network runs once per photo in the background (`deno-app/src/denoising.rs`), and
+each strength is a blend on the CPU, demosaiced on the card.
 
 ## What it does
 
