@@ -58,7 +58,7 @@ struct TileSettings {
     border: u32,
     edges: u32,
     overlap: u32,
-    pad: u32,
+    halo: u32,
     a: [f32; 4],
     b: [f32; 4],
     balance: [f32; 4],
@@ -194,6 +194,12 @@ impl Denoiser {
         tiling: Tiling,
     ) -> Result<Vec<f32>, Error> {
         check(&photo, noise, balance, tiling)?;
+        if tiling.step(1 << self.weights.levels) == 0 {
+            return Err(Error::Input(format!(
+                "tiles of {} are too small for this network's {} levels",
+                tiling.tile, self.weights.levels
+            )));
+        }
         let total = self.run(gpu, &photo, noise, balance, tiling)?;
         Ok(gpu.read(&total)?)
     }
@@ -207,16 +213,17 @@ impl Denoiser {
         tiling: Tiling,
     ) -> Result<Buffer, Error> {
         let (width, height) = (photo.width, photo.height);
-        let rows = tiling.spans(height + 2 * tiling.border);
-        let columns = tiling.spans(width + 2 * tiling.border);
         // Whole levels, and the coarsest band at least 4 pixels for its DCT.
         let whole = 1 << self.weights.levels;
+        let rows = tiling.spans(height + 2 * tiling.border, whole);
+        let columns = tiling.spans(width + 2 * tiling.border, whole);
         let size = |length: usize| length.max(2 * whole).next_multiple_of(whole) as u32;
         let base = TileSettings {
             size: [size(columns[0].length), size(rows[0].length)],
             photo: [width as u32, height as u32],
             border: tiling.border as u32,
             overlap: tiling.overlap as u32,
+            halo: tiling.halo as u32,
             a: noise.a,
             b: noise.b,
             balance,
@@ -679,8 +686,8 @@ fn check(photo: &Packed, noise: Noise, balance: [f32; 4], tiling: Tiling) -> Res
     if !balance.iter().all(|gain| gain.is_finite() && *gain > 0.0) {
         return bad("the white balance must be finite and above 0");
     }
-    if tiling.overlap == 0 || tiling.tile <= 2 * tiling.overlap {
-        return bad("tiles must be more than twice their overlap");
+    if tiling.overlap == 0 || tiling.tile <= 2 * (tiling.halo + tiling.overlap) {
+        return bad("tiles must be more than twice their halo and overlap");
     }
     Ok(())
 }

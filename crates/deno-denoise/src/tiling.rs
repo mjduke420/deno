@@ -1,12 +1,16 @@
-//! Where the tiles go: square pieces that overlap, blended with linear ramps, as the lab's
-//! `denoise_full` does it.
+//! Where the tiles go: square pieces that overlap, blended with linear ramps. Each tile's inner
+//! sides have a halo that the network sees but that does not count, since near a cut the
+//! network lacks what lies beyond. With no halo this is the lab's `denoise_full`.
 
 /// How a photo is cut up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tiling {
     /// Side of a tile, in packed pixels.
     pub tile: usize,
-    /// Width of the ramp from one tile to the next.
+    /// Pixels along the inner sides of a tile that the network sees but that do not count: near
+    /// a cut the network lacks what lies beyond it.
+    pub halo: usize,
+    /// Width of the ramp from one tile to the next, inside the halo.
     pub overlap: usize,
     /// Mirrored around the whole photo first, so its edges behave like the inside.
     pub border: usize,
@@ -16,7 +20,8 @@ impl Default for Tiling {
     fn default() -> Self {
         Self {
             tile: 512,
-            overlap: 48,
+            halo: 32,
+            overlap: 16,
             border: 32,
         }
     }
@@ -33,27 +38,42 @@ pub struct Span {
 }
 
 impl Tiling {
-    /// Spans along a side of `size` (mirrored) pixels.
-    pub fn spans(&self, size: usize) -> Vec<Span> {
-        let step = self.tile - 2 * self.overlap;
-        (0..size)
-            .step_by(step)
-            .map(|start| {
-                let end = (start + self.tile).min(size);
-                let start = end.saturating_sub(self.tile);
-                Span {
-                    start,
-                    length: end - start,
-                    first: start == 0,
-                    last: end == size,
-                }
-            })
-            .collect()
+    /// Spans along a side of `size` (mirrored) pixels. Every tile starts at a multiple of
+    /// `align`: the network halves the image several times, so it gives a slightly different
+    /// answer for the same pixels shifted by an amount that is not a multiple of that. Aligned,
+    /// a tile sees the photo just as one tile for the whole photo would. The last tile ends at
+    /// the edge and may be shorter.
+    pub fn spans(&self, size: usize, align: usize) -> Vec<Span> {
+        let step = self.step(align);
+        let mut spans = Vec::new();
+        let mut start = 0;
+        loop {
+            let end = (start + self.tile).min(size);
+            spans.push(Span {
+                start,
+                length: end - start,
+                first: start == 0,
+                last: end == size,
+            });
+            if end == size {
+                return spans;
+            }
+            start += step;
+        }
+    }
+
+    /// From the start of one tile to the next: whole multiples of `align`, so 0 if the tile is
+    /// too small for its halo, overlap and that.
+    pub fn step(&self, align: usize) -> usize {
+        let step = self.tile.saturating_sub(2 * (self.halo + self.overlap));
+        step / align.max(1) * align.max(1)
     }
 
     /// Weight of pixel `n` of a span when blending. The shader has the same.
     pub fn weight(&self, span: Span, n: usize) -> f32 {
-        let ramp = |n: usize| (n + 1).min(self.overlap) as f32 / self.overlap as f32;
+        let ramp = |n: usize| {
+            (n + 1).saturating_sub(self.halo).min(self.overlap) as f32 / self.overlap as f32
+        };
         let half = span.length / 2;
         if (span.first && n < half) || (span.last && n >= half) || (span.first && span.last) {
             return 1.0;
@@ -69,12 +89,13 @@ mod tests {
     #[test]
     fn spans_cover_everything_and_end_at_the_edge() {
         let tiling = Tiling::default();
-        let spans = tiling.spans(3064);
+        let spans = tiling.spans(3064, 16);
         assert_eq!(spans.len(), 8);
-        assert_eq!(spans[0].start, 0);
-        assert!(spans.iter().all(|span| span.length == 512));
+        assert!(spans.iter().all(|span| span.start % 16 == 0));
+        assert!(spans[..7].iter().all(|span| span.length == 512));
         let last = spans.last().unwrap();
         assert_eq!(last.start + last.length, 3064);
+        assert!(last.length > 2 * (tiling.halo + tiling.overlap));
         assert!(last.last && !spans[1].first && !spans[1].last);
         let mut total = vec![0.0_f32; 3064];
         for span in &spans {
@@ -89,7 +110,7 @@ mod tests {
     #[test]
     fn a_small_photo_is_one_tile_weighted_one() {
         let tiling = Tiling::default();
-        let spans = tiling.spans(300);
+        let spans = tiling.spans(300, 16);
         assert_eq!(
             spans,
             [Span {
@@ -100,5 +121,31 @@ mod tests {
             }]
         );
         assert!((0..300).all(|n| tiling.weight(spans[0], n) == 1.0));
+    }
+
+    #[test]
+    fn the_halo_never_counts_and_the_weights_cover_everything() {
+        let tiling = Tiling {
+            tile: 192,
+            halo: 32,
+            overlap: 16,
+            border: 32,
+        };
+        for size in [193, 300, 424, 1000] {
+            let spans = tiling.spans(size, 16);
+            let mut total = vec![0.0_f32; size];
+            for span in &spans {
+                for n in 0..span.length {
+                    let weight = tiling.weight(*span, n);
+                    let inner_start = !span.first && n < tiling.halo;
+                    let inner_end = !span.last && n >= span.length - tiling.halo;
+                    if inner_start || inner_end {
+                        assert_eq!(weight, 0.0, "size {size} span {span:?} n {n}");
+                    }
+                    total[span.start + n] += weight;
+                }
+            }
+            assert!(total.iter().all(|&sum| sum >= 1.0), "size {size}");
+        }
     }
 }

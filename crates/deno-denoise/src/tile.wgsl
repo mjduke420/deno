@@ -8,6 +8,7 @@ struct Tile {
     border: u32,
     edges: u32, // 1 first column, 2 last column, 4 first row, 8 last row
     overlap: u32,
+    halo: u32, // inside the tile's inner sides, seen but not counted
     a: vec4<f32>, // noise variance a * x + b, per channel
     b: vec4<f32>,
     balance: vec4<f32>, // white balance, per channel
@@ -111,10 +112,10 @@ fn pilot(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// How much the tile counts at `n` along a side: ramps up and down over the overlap, except
-// towards the edges of the photo.
+// How much the tile counts at `n` along a side: nothing in the halo, then ramps up and down
+// over the overlap, except towards the edges of the photo.
 fn ramp(n: u32) -> f32 {
-    return f32(min(n + 1u, tile.overlap)) / f32(tile.overlap);
+    return f32(min(max(n + 1u, tile.halo) - tile.halo, tile.overlap)) / f32(tile.overlap);
 }
 
 fn along(n: u32, length: u32, first: bool, last: bool) -> f32 {

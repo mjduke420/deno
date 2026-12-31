@@ -71,6 +71,7 @@ fn reference(bytes: &[u8]) -> Reference {
         balance: four("wb"),
         tiling: header.get("tile").map(|tile| Tiling {
             tile: tile.as_u64().unwrap() as usize,
+            halo: header["halo"].as_u64().unwrap() as usize,
             overlap: header["overlap"].as_u64().unwrap() as usize,
             border: header["border"].as_u64().unwrap() as usize,
         }),
@@ -82,6 +83,7 @@ fn reference(bytes: &[u8]) -> Reference {
 /// One tile for the whole image and no border: the network exactly as PyTorch ran it.
 const WHOLE: Tiling = Tiling {
     tile: 1 << 14,
+    halo: 0,
     overlap: 48,
     border: 0,
 };
@@ -173,6 +175,7 @@ fn untrained_bgpp_changes_next_to_nothing() {
     };
     let tiling = Tiling {
         tile: 64,
+        halo: 0,
         overlap: 8,
         border: 32,
     };
@@ -242,6 +245,7 @@ fn gains_of_one_change_nothing() {
             BALANCE,
             Tiling {
                 tile: 64,
+                halo: 0,
                 overlap: 8,
                 border: 32,
             },
@@ -251,8 +255,9 @@ fn gains_of_one_change_nothing() {
     assert!(difference < 0.01, "{difference}");
 }
 
-#[test]
-fn tiles_leave_no_seams() {
+/// The largest and the mean difference between two tilings of the made up photo, and the
+/// largest change denoising makes.
+fn tilings_differ(first: Tiling, second: Tiling) -> (f32, f32, f32) {
     let (gpu, denoiser) = &*CARD;
     let (width, height) = (360, 300);
     let input = scene(width, height);
@@ -261,46 +266,66 @@ fn tiles_leave_no_seams() {
         width,
         height,
     };
-    let tiled = denoiser
-        .denoise_with(
-            gpu,
-            photo,
-            NOISE,
-            BALANCE,
-            Tiling {
-                tile: 192,
-                overlap: 48,
-                border: 32,
-            },
-        )
-        .unwrap();
-    let whole = denoiser
-        .denoise_with(
-            gpu,
-            photo,
-            NOISE,
-            BALANCE,
-            Tiling {
-                border: 32,
-                ..WHOLE
-            },
-        )
-        .unwrap();
-    let difference = worst(&tiled, &whole);
-    let mean = tiled
+    let run = |tiling| {
+        denoiser
+            .denoise_with(gpu, photo, NOISE, BALANCE, tiling)
+            .unwrap()
+    };
+    let (one, two) = (run(first), run(second));
+    let largest = worst(&one, &two);
+    let mean = one
         .iter()
-        .zip(&whole)
+        .zip(&two)
         .map(|(a, b)| (a - b).abs())
         .sum::<f32>()
-        / tiled.len() as f32;
-    let change = worst(&input, &whole);
-    println!(
-        "tiled against whole: largest {difference} DN, mean {mean} DN (denoising changes up to {change} DN)"
-    );
-    // The noise here is about 250 DN. Tiles see less around them than the whole photo does, so
-    // they differ a little, but far below the noise: nothing to see at the seams.
-    assert!(difference < 125.0 && mean < 5.0, "{difference} {mean}");
+        / one.len() as f32;
+    (largest, mean, worst(&input, &two))
 }
+
+/// Tiles of 192 with the default halo and ramp.
+const SMALL: Tiling = Tiling {
+    tile: 192,
+    halo: 32,
+    overlap: 16,
+    border: 32,
+};
+
+/// Tiled against one tile for the whole photo. The noise here is about 250 DN. Without a halo
+/// they differ by about 25 DN next to the cuts (and by up to 80 DN when tiles also started off
+/// the grid of whole levels); the halo keeps the cuts out of what counts. What is left is at the
+/// photo's own edge, where one tile and many are mirrored out a little differently.
+#[test]
+fn tiles_leave_no_seams() {
+    let whole = Tiling {
+        border: 32,
+        ..WHOLE
+    };
+    let (largest, mean, change) = tilings_differ(SMALL, whole);
+    let no_halo = Tiling {
+        halo: 0,
+        overlap: 48,
+        ..SMALL
+    };
+    let (before, _, _) = tilings_differ(no_halo, whole);
+    println!(
+        "tiled against whole: largest {largest} DN, mean {mean} DN, without a halo {before} DN \
+         (denoising changes up to {change} DN)"
+    );
+    assert!(largest < BOUND && mean < 0.2, "{largest} {mean}");
+    assert!(before > 3.0 * largest, "{before} {largest}");
+}
+
+/// Two grids whose cuts fall in different places agree as closely.
+#[test]
+fn two_tile_grids_agree() {
+    let other = Tiling { tile: 256, ..SMALL };
+    let (largest, mean, _) = tilings_differ(SMALL, other);
+    println!("tiles of 192 against 256: largest {largest} DN, mean {mean} DN");
+    assert!(largest < BOUND && mean < 0.2, "{largest} {mean}");
+}
+
+/// How far two tilings may differ on the made up photo, in DN.
+const BOUND: f32 = 8.0;
 
 #[test]
 fn bad_input_is_an_error() {
@@ -320,6 +345,22 @@ fn bad_input_is_an_error() {
     assert!(run(8, negative, BALANCE).contains("noise"));
     assert!(run(8, NOISE, [1.0, f32::NAN, 1.0, 1.0]).contains("white balance"));
     assert!(Denoiser::new(gpu, b"nonsense").is_err());
+    // A step between tiles of less than the network's whole levels.
+    let photo = Packed {
+        values: &values,
+        width: 8,
+        height: 8,
+    };
+    let tiling = Tiling {
+        tile: 64,
+        halo: 24,
+        overlap: 7,
+        border: 32,
+    };
+    let error = denoiser
+        .denoise_with(gpu, photo, NOISE, BALANCE, tiling)
+        .unwrap_err();
+    assert!(error.to_string().contains("too small"), "{error}");
 }
 
 /// A 24 megapixel photo. Run by hand: cargo test --release -p deno-denoise -- --ignored --nocapture
