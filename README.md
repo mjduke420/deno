@@ -1,14 +1,13 @@
 # deno
 
-Deno is a RAW file manager and darkroom development tool. Built for Linux first using Rust, with deno you can catalog your shoots, cull them with star ratings, develop the keepers with GPU AI denoise, and batch-export portfolio JPEGs.
+Deno is a RAW file manager and darkroom development tool. Built for Linux first using Rust, with deno you can catalog your shoots, cull them with star ratings, develop the keepers with GPU machine learning denoise, and batch-export portfolio JPEGs.
 
 Non-destructive and reference-in-place: your original RAW files are never modified, moved or copied. Import directly from your Canon camera. Supports CR2 and CR3 RAW formats.
 
 ## Status
 
-Working today: the library, culling, Develop with saved edits, deleting, and exporting JPEGs from the
-command line. Still to come, in this order: camera import, exporting from the window, and AI
-denoise. See `docs/plans/roadmap.md`.
+Working today: the library, culling, Develop with saved edits, denoise, deleting, and exporting
+JPEGs from the command line. Still to come: camera import and exporting from the window. See `docs/plans/roadmap.md`.
 
 Only CR3 files from a Canon EOS R8 have been tested so far. Photos are developed on the graphics
 card. It is tested on an RTX 3090, and exporting needs about 4 GB of free memory on it.
@@ -42,7 +41,7 @@ From the command line:
 
 ```bash
 cargo run --release -p deno-cli -- info photo.CR3
-cargo run --release -p deno-cli -- export photo.CR3 out.jpg [--settings-from lightroom.jpg] [--quality 95]
+cargo run --release -p deno-cli -- export photo.CR3 out.jpg [--settings-from lightroom.jpg] [--quality 95] [--denoise 0.9]
 ```
 
 `--settings-from` takes the settings from a JPEG exported by Lightroom, or an `.xmp` sidecar. Masks,
@@ -92,12 +91,25 @@ Presets save the current settings under a name, for any other photo. Photos star
 profile fitted to Lightroom's output, with lens corrections for the lenses it knows (RF50mm F1.8 and
 RF100-400mm).
 
+### Denoise
+
+Turn on **Enable Denoise** in Develop and set the strength. deno measures how noisy a photo is by itself.
+
+The denoiser is deno's own. It works on the sensor's values before they are demosaiced, where noise is still
+simple. It splits the photo into bands from fine to coarse and turns each down by an amount between nothing and
+all, so it can take detail away but never paint any. A small machine learning model, trained from scratch, decides how much. It
+runs as shaders on any graphics card with Vulkan; there is nothing to download.
+
+It was made for the Canon EOS R8. At ISO 102400 fine detail is smeared and deep shadows turn grey, and coloured
+specks can stay along dark edges. More in `crates/deno-denoise/README.md`.
+
 ## Where your data lives
 
 ```
 ~/RawDenoise/
   catalog.db     <- folders, photos, ratings, flags, labels, edits, presets
   thumbs/        <- thumbnails (safe to delete; they are made again)
+  denoise/       <- denoised photos, up to 20 GB (safe to delete too)
 ```
 
 **`catalog.db` is the only irreplaceable file:** it holds every rating and edit you've made. Back it
@@ -112,6 +124,7 @@ Measured at 1920x1080 on an RTX 3090, with 24 megapixel photos:
 |---|---|
 | Moving a slider, every slider in use | 4 ms to render, 10 ms for the whole frame |
 | Exporting a photo | about 1 s |
+| Denoising a photo, the first time | about 2 s |
 | Scrolling past 5399 photos | 10 ms a frame |
 | Looking for new photos when there are none | 0.08 s |
 
@@ -127,6 +140,7 @@ The second needs files that are not in this repo: see `crates/deno-reference/REA
     crates/deno-core       settings, catalog, scanning, deleting, Lightroom settings
     crates/deno-raw        decoding and demosaicing
     crates/deno-gpu        what the shaders run on
+    crates/deno-denoise    the denoiser: its shaders and trained weights
     crates/deno-engine     the develop engine and lens corrections, as WGSL shaders
     crates/deno-export     from a RAW file and its edits to a finished JPEG
     crates/deno-app        the window

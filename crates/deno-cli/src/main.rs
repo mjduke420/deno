@@ -1,5 +1,8 @@
 //! Reads and renders photos from the command line, for tests and comparisons.
 
+mod npy;
+mod rendered;
+
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -16,7 +19,20 @@ const USAGE: &str = "\
 deno-cli info <photo>               what the file says about the shot
 deno-cli half <photo> <out.png>     the undeveloped photo at half size, for a look
 deno-cli export <photo> <out.jpg> [--settings-from <jpg or xmp>] [--quality <1 to 100>]
-                                    the finished photo, with a Lightroom file's settings if given";
+                [--denoise <0 to 1>] [--library <folder>]
+                                    the finished photo, with a Lightroom file's settings if given,
+                                    denoised by the amount given, keeping the denoised photo in
+                                    the library's denoise folder if given
+
+Internal, for the lab, which may change at any time:
+deno-cli denoised-bayer <photo> <out.npy>
+                                    packed sensor values denoised at full strength
+deno-cli rendered-bayer <reference raw> <bayer.npy> <settings.npy> <out.npy>
+                                    packed crops (float32 (N, 4, H, W), DN less black) developed
+                                    with deno's default settings, no lens correction and a fixed
+                                    exposure; settings (float32 (N, 4)) per crop: white DN, red
+                                    and blue balance (green 1), exposure stops; colour matrix
+                                    from the reference; out: 16-bit sRGB (N, 2H, 2W, 3)";
 const DEFAULT_QUALITY: u8 = 95;
 
 fn main() -> ExitCode {
@@ -29,6 +45,14 @@ fn main() -> ExitCode {
             Some(options) => export(Path::new(photo), Path::new(out), &options),
             None => return usage(),
         },
+        // For the lab: listed as internal in the usage.
+        ["denoised-bayer", photo, out] => denoised_bayer(Path::new(photo), Path::new(out)),
+        ["rendered-bayer", reference, bayer, settings, out] => rendered::rendered_bayer(
+            Path::new(reference),
+            Path::new(bayer),
+            Path::new(settings),
+            Path::new(out),
+        ),
         _ => return usage(),
     };
     match result {
@@ -48,6 +72,8 @@ fn usage() -> ExitCode {
 struct ExportOptions<'a> {
     settings_from: Option<&'a Path>,
     quality: u8,
+    denoise: Option<f64>,
+    library: Option<&'a Path>,
 }
 
 impl<'a> ExportOptions<'a> {
@@ -55,6 +81,8 @@ impl<'a> ExportOptions<'a> {
         let mut found = Self {
             settings_from: None,
             quality: DEFAULT_QUALITY,
+            denoise: None,
+            library: None,
         };
         let (pairs, []) = options.as_chunks() else {
             return None;
@@ -66,6 +94,11 @@ impl<'a> ExportOptions<'a> {
                     let quality = value.parse().ok();
                     found.quality = quality.filter(|quality| (1..=100).contains(quality))?;
                 }
+                ["--denoise", value] => {
+                    let amount = value.parse().ok();
+                    found.denoise = Some(amount.filter(|amount| (0.0..=1.0).contains(amount))?);
+                }
+                ["--library", folder] => found.library = Some(Path::new(folder)),
                 _ => return None,
             }
         }
@@ -77,8 +110,12 @@ fn export(photo: &Path, out: &Path, options: &ExportOptions) -> Result<(), Box<d
     if out.exists() {
         return Err(format!("{}: already exists", out.display()).into());
     }
-    let raw = read(photo)?;
-    let edits = match options.settings_from {
+    let raw = if options.denoise.is_some() {
+        read_with(photo, deno_raw::read_for_denoise)?
+    } else {
+        read(photo)?
+    };
+    let mut edits = match options.settings_from {
         None => EditState::default(),
         Some(file) => {
             let settings = lightroom::read(file)
@@ -90,9 +127,20 @@ fn export(photo: &Path, out: &Path, options: &ExportOptions) -> Result<(), Box<d
             settings.edits_for(raw.metadata.white_balance)
         }
     };
+    if let Some(amount) = options.denoise {
+        edits.denoise_enabled = true;
+        edits.denoise_amount = amount;
+    }
+    let kept = match options.library {
+        Some(library) => Some(
+            deno_core::denoised::path_for(library, photo)
+                .map_err(|error| format!("{}: {error}", photo.display()))?,
+        ),
+        None => None,
+    };
     let renderer = Renderer::new()?;
     let start = Instant::now();
-    let finished = renderer.render(&raw, &edits)?;
+    let finished = renderer.render_kept(&raw, &edits, kept.as_deref())?;
     println!(
         "rendered in {} ms on {}",
         start.elapsed().as_millis(),
@@ -111,10 +159,45 @@ fn export(photo: &Path, out: &Path, options: &ExportOptions) -> Result<(), Box<d
 }
 
 fn read(photo: &Path) -> Result<RawPhoto, deno_raw::Error> {
+    read_with(photo, deno_raw::read)
+}
+
+fn read_with(
+    photo: &Path,
+    how: fn(&Path) -> Result<RawPhoto, deno_raw::Error>,
+) -> Result<RawPhoto, deno_raw::Error> {
     let start = Instant::now();
-    let raw = deno_raw::read(photo)?;
+    let raw = how(photo)?;
     println!("read in {} ms", start.elapsed().as_millis());
     Ok(raw)
+}
+
+/// The photo's packed sensor values denoised at full strength, as a NumPy file of float32
+/// shaped (4, height, width): R, G1, G2, B in DN less black, unclipped.
+fn denoised_bayer(photo: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+    let raw = read_with(photo, deno_raw::read_for_denoise)?;
+    let sensor = raw.sensor.as_ref().ok_or("no sensor values")?;
+    let noise = &sensor.noise;
+    let b_from = if noise.measured {
+        "the margin"
+    } else {
+        "the table"
+    };
+    println!(
+        "a {:?}, b {:?} from {b_from}, balance {:?}",
+        noise.a, noise.b, sensor.balance
+    );
+    let mut target = create(out)?;
+    let renderer = Renderer::new()?;
+    let start = Instant::now();
+    let values = renderer.denoised(sensor, None)?;
+    println!(
+        "denoised in {} ms on {}",
+        start.elapsed().as_millis(),
+        renderer.gpu.name
+    );
+    npy::write_f32(&mut target, &values, &[4, sensor.height, sensor.width])?;
+    Ok(target.flush()?)
 }
 
 fn info(photo: &Path) -> Result<(), Box<dyn Error>> {
@@ -169,4 +252,19 @@ fn write_png(out: impl Write, image: &Image) -> Result<(), Box<dyn Error>> {
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header()?.write_image_data(&bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denoise_takes_an_amount_from_0_to_1() {
+        let options = ExportOptions::parse(&["--denoise", "0.5", "--library", "/a"]).unwrap();
+        assert_eq!(options.denoise, Some(0.5));
+        assert_eq!(options.library, Some(Path::new("/a")));
+        assert!(ExportOptions::parse(&["--denoise", "1.5"]).is_none());
+        assert!(ExportOptions::parse(&["--denoise"]).is_none());
+        assert_eq!(ExportOptions::parse(&[]).unwrap().denoise, None);
+    }
 }

@@ -16,6 +16,7 @@ use eframe::egui::{
     Panel, Rect, RichText, ScrollArea, Sense, Ui, ViewportCommand, pos2, vec2,
 };
 
+use crate::denoising::{Denoising, Tools};
 use crate::editor::Editor;
 use crate::library::{Library, Request};
 use crate::loading::{self, News};
@@ -46,6 +47,10 @@ pub struct App {
     gpu: Arc<Gpu>,
     demosaicer: Arc<Demosaicer>,
     preview: Preview,
+    /// What denoising needs; the denoiser is made the first time.
+    tools: Tools,
+    /// For the open photo, once denoise has been turned on for it.
+    denoising: Option<Denoising>,
     photo: Option<Open>,
     loading: Option<(PathBuf, Receiver<News>)>,
     message: Option<String>,
@@ -56,6 +61,8 @@ pub struct App {
     scrolling: Option<Scrolling>,
     screenshot: Option<PathBuf>,
     start_zoomed: bool,
+    /// `--denoise`: turn denoise on for the photo opened, without saving it.
+    denoise_on_open: bool,
 }
 
 /// The photo in the window.
@@ -92,15 +99,24 @@ impl App {
                 .join("RawDenoise"),
         };
         let catalog = Arc::new(Catalog::open_library(&folder)?);
-        let library = Library::new(catalog.clone(), folder, &context.egui_ctx);
+        let library = Library::new(catalog.clone(), folder.clone(), &context.egui_ctx);
         let has_photo = options.photo.is_some();
+        let demosaicer = Arc::new(Demosaicer::new(&gpu)?);
+        let tools = Tools {
+            gpu: gpu.clone(),
+            demosaicer: demosaicer.clone(),
+            denoiser: Arc::default(),
+            library: folder,
+        };
         let mut app = Self {
             page: Page::Library,
             library,
             current: None,
             next: None,
-            demosaicer: Arc::new(Demosaicer::new(&gpu)?),
+            demosaicer,
             preview: Preview::new(gpu.clone(), window)?,
+            tools,
+            denoising: None,
             gpu,
             photo: None,
             loading: None,
@@ -112,6 +128,7 @@ impl App {
             scrolling: (options.timings && !has_photo).then(Scrolling::new),
             screenshot: options.screenshot,
             start_zoomed: options.zoom,
+            denoise_on_open: options.denoise,
         };
         if let Some(photo) = options.photo {
             app.open(photo, &context.egui_ctx);
@@ -343,6 +360,13 @@ impl App {
                     self.view = PhotoView::default();
                     let lens = lens_of(&opened.metadata);
                     self.editor.open(self.current, lens.clone());
+                    if self.denoise_on_open
+                        && let Some(edits) = self.editor.edits()
+                    {
+                        let mut edits = edits.clone();
+                        edits.denoise_enabled = true;
+                        self.editor.try_out(edits);
+                    }
                     self.photo = Some(Open {
                         id: self.current,
                         size: vec2(opened.photo.width as f32, opened.photo.height as f32),
@@ -355,7 +379,44 @@ impl App {
         }
     }
 
+    /// Starts denoising the open photo once denoise is on, and shows each blend as it comes.
+    fn denoise(&mut self, window: &Context) {
+        let edits = self.editor.edits();
+        let (Some(photo), Some(edits)) = (&self.photo, edits) else {
+            self.denoising = None;
+            self.editor.denoise_note = None;
+            return;
+        };
+        let (enabled, amount) = (edits.denoise_enabled, edits.denoise_amount);
+        if self
+            .denoising
+            .as_ref()
+            .is_some_and(|denoising| denoising.path != photo.path)
+        {
+            // Another photo: the old one's blends are of no use.
+            self.denoising = None;
+        }
+        if enabled && self.denoising.is_none() {
+            let tools = self.tools.clone();
+            let started = Denoising::start(photo.path.clone(), tools, window.clone());
+            self.denoising = Some(started);
+        }
+        let Some(denoising) = &mut self.denoising else {
+            self.editor.denoise_note = None;
+            return;
+        };
+        if enabled {
+            denoising.ask(amount);
+        }
+        if let Some((_, blended)) = denoising.receive() {
+            self.preview.set_denoised(Some(blended));
+        }
+        self.editor.denoise_note = denoising.note().filter(|_| enabled);
+    }
+
     fn canvas(&mut self, ui: &mut Ui) {
+        // Again after the panels, so that a moved slider is asked for in the same frame.
+        self.denoise(&ui.ctx().clone());
         let (canvas, response) =
             ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         ui.painter().rect_filled(canvas, 0.0, theme::CANVAS);
@@ -444,7 +505,8 @@ impl App {
                 ui.painter().galley(corner, text, theme::TEXT);
             }
         }
-        if self.preview.is_finished(&edits, wanted) {
+        let denoised = self.denoising.as_ref().is_none_or(Denoising::is_settled);
+        if self.preview.is_finished(&edits, wanted) && denoised {
             self.photograph_the_window(ui.ctx());
         }
         self.run_timings(ui, canvas, wanted, density);
@@ -552,6 +614,7 @@ impl Drop for App {
 impl eframe::App for App {
     fn logic(&mut self, context: &Context, _: &mut eframe::Frame) {
         self.receive();
+        self.denoise(context);
         let dropped = context.input(|input| {
             let first = input.raw.dropped_files.first();
             first.map(|file| file.path().to_path_buf())

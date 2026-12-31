@@ -3,12 +3,12 @@
 A native Linux program for Canon RAW files (CR2 and CR3): catalog, cull, develop and export. Written
 in Rust, with the photo developed on the graphics card.
 
-**Working:** decoding, the develop engine, the library, deleting, Develop with every panel but denoise,
+**Working:** decoding, the develop engine, the library, deleting, Develop with every panel, denoise,
 saved edits, undo, presets, and export from the command line.
 
 **Next:** step 12, camera import.
 
-An earlier version of deno, in another language, had camera import, batch export and AI denoise. It
+An earlier version of deno, in another language, had camera import, batch export and denoise. It
 was removed on 2026-12-30 and is in the history at commit `a730d5c`, which the steps below point to
 as the starting point: `git show a730d5c:<path>`.
 
@@ -22,7 +22,7 @@ as the starting point: `git show a730d5c:<path>`.
 | Demosaic | our own RCD, on the card | Written from the published method |
 | Trash | `gio trash` | The `trash` crate is no longer maintained |
 | Camera | GNOME's mount, read as files | `gphoto2` only if that proves unreliable |
-| Denoise | `ort` (ONNX Runtime) with CUDA, optional | Without it only Denoise is unavailable |
+| Denoise | our own, as `wgpu` shaders | Any card, nothing to install. See step 14 |
 
 - One engine renders the preview and the export, so they can't drift apart.
 - Edits stay in the JSON format they have, so existing catalogs keep opening.
@@ -78,16 +78,20 @@ doesn't is named.
 Test: `cargo test -p deno-export -p deno-app export`
 Depends on: none
 
-### Step 14: AI denoise
-Files: `crates/deno-denoise/src/*.rs`
-Do: NAFNet (SIDD) through ONNX Runtime, on overlapping tiles of 512 pixels with 32 of overlap, blended with a
-feathered mask, then matched to the photo's own colour at large scale. Work in 12 bits with a gamma
-of 2.2: 8 bits shows steps in dark walls. Keep results on disk, up to 20 GB, named as thumbnails are.
-Start from: `core/denoise.py` and `core/denoise_cache.py`
-Acceptance: no tile seams on a plain wall at 4 times the contrast; without ONNX Runtime the app still
-runs and says why Denoise is off; a photo with denoise on can be exported.
-Test: `cargo test -p deno-denoise -- --include-ignored`
-Depends on: none. The weights first have to be converted to ONNX, once.
+### Step 14: Denoise
+Status: done (2026-12-31). Our own denoiser, BGP-P, written as wgpu compute shaders, so it runs on any card.
+Files: `crates/deno-denoise/src/*.rs` and `*.wgsl`, noise table in `crates/deno-raw/src/noise.rs`
+What it does: works on the packed sensor samples (RGGB, before demosaic), divides by the noise
+measured for the R8 at the photo's ISO (shot noise, read noise from the file's optical black), runs
+a band pyramid with a gain per band that is bounded and is exactly 1 where it does nothing, and a
+small learned network that picks the gains. One set of weights for every ISO. Tiles of 512 with a
+32 pixel halo, mirrored at the photo edge. Weights: `crates/deno-denoise/weights/denoise.weights`
+(lab name bgppw_v1, 2.55M parameters, trained on Mat's own photos; he agreed to publish them). 24 MP in about 1.9 s on an RTX 3090, 1.3 GB of card memory.
+In the app: Develop, Denoise panel (on/off and amount). Export: `deno-cli export ... --denoise 1`.
+Denoised photos are kept on disk in the library's denoise folder, up to 20 GB.
+Acceptance: no tile seams on a plain wall at 4 times the contrast (checked in the lab, and gpu_tests.rs); a photo with denoise on can be exported.
+Test: `cargo test -p deno-denoise -- --include-ignored` (the ignored tests need a GPU)
+Not done: no comparison with Lightroom yet; the shot noise table is about 10% high at ISO 2000 to 12800; other cameras use the R8 table and are untested.
 
 ### Step 15: Packaging
 Files: `packaging/`, `README.md`
@@ -101,4 +105,3 @@ After that: crop, masks and healing.
 
 - **`rawler` misreads a future camera.** The fallback is LibRaw, behind `deno-raw`.
 - **Colour on a wide-gamut screen** is not managed.
-- **ONNX Runtime with CUDA is fiddly to install.** That is why it is optional.

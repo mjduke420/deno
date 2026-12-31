@@ -839,6 +839,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "deno-core",
+ "deno-denoise",
  "deno-engine",
  "deno-export",
  "deno-gpu",
@@ -878,6 +879,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "deno-denoise"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "deno-gpu",
+ "deno-raw",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.27",
+ "wgpu",
+]
+
+[[package]]
 name = "deno-engine"
 version = "0.1.0"
 dependencies = [
@@ -896,13 +910,17 @@ name = "deno-export"
 version = "0.1.0"
 dependencies = [
  "deno-core",
+ "deno-denoise",
  "deno-engine",
  "deno-gpu",
  "deno-raw",
  "deno-reference",
+ "half",
  "jpeg-encoder",
  "kamadak-exif",
  "rayon",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.27",
  "zune-jpeg",
 ]

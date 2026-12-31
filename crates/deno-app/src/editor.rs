@@ -12,7 +12,7 @@ use eframe::egui::{Button, ComboBox, Context, Key, Modifiers, Ui};
 
 use crate::ask::{self, Named};
 use crate::history::History;
-use crate::panels::{Pages, basic, color, curve, detail, histogram, section};
+use crate::panels::{Pages, basic, color, curve, denoise, detail, histogram, section};
 
 /// How long to wait after the catalog could not be written.
 const RETRY: Duration = Duration::from_secs(2);
@@ -29,6 +29,8 @@ pub struct Editor {
     pub message: Option<String>,
     /// Something went wrong, and not just happened.
     pub is_warning: bool,
+    /// What the denoiser is doing for the open photo, or why it can't, shown in its panel.
+    pub denoise_note: Option<String>,
 }
 
 struct Open {
@@ -58,6 +60,7 @@ impl Editor {
             copied: None,
             message: None,
             is_warning: false,
+            denoise_note: None,
         };
         if let Err(error) = seed_builtin(&editor.catalog) {
             editor.warn(error.to_string());
@@ -135,6 +138,11 @@ impl Editor {
             Some(open) if !self.shows_before => open.history.edits.clone(),
             _ => EditState::default(),
         }
+    }
+
+    /// The open photo's edits, even while the photo is shown as it was before them.
+    pub fn edits(&self) -> Option<&EditState> {
+        Some(&self.open.as_ref()?.history.edits)
     }
 
     /// For `--timings`: other edits, which are never saved.
@@ -369,11 +377,18 @@ impl Editor {
             let Some(open) = &mut self.open else {
                 // As they will be, to look at.
                 let mut edits = EditState::default();
-                panels(ui, &mut edits, &Lens::default(), &mut self.pages);
+                panels(ui, &mut edits, &Lens::default(), &mut self.pages, None);
                 return;
             };
             let before = open.history.edits.clone();
-            panels(ui, &mut open.history.edits, &open.lens, &mut self.pages);
+            let note = self.denoise_note.as_deref();
+            panels(
+                ui,
+                &mut open.history.edits,
+                &open.lens,
+                &mut self.pages,
+                note,
+            );
             if open.history.edits != before {
                 self.shows_before = false;
             }
@@ -457,12 +472,14 @@ impl Editor {
     }
 }
 
-fn panels(ui: &mut Ui, edits: &mut EditState, lens: &Lens, pages: &mut Pages) {
+fn panels(ui: &mut Ui, edits: &mut EditState, lens: &Lens, pages: &mut Pages, note: Option<&str>) {
     basic::show(ui, &mut edits.tone);
     curve::show(ui, &mut edits.look, &mut pages.channel);
     color::mixer(ui, &mut edits.look, &mut pages.mixer);
     color::grading(ui, &mut edits.look, &mut pages.zone);
     detail::detail(ui, &mut edits.look);
+    let (enabled, amount) = (&mut edits.denoise_enabled, &mut edits.denoise_amount);
+    denoise::show(ui, enabled, amount, note);
     detail::lens(ui, &mut edits.lens, lens);
     color::calibration(ui, &mut edits.look);
 }

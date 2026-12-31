@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod delete;
+pub mod denoised;
 pub mod formats;
 pub mod lightroom;
 pub mod presets;

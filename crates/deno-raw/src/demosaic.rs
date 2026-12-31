@@ -153,6 +153,7 @@ mod tests {
                         .collect(),
                 },
                 to_prophoto: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                sensor: None,
             };
             let image = demosaicer.image(gpu, &photo).unwrap();
             assert_eq!((image.width, image.height), (width, height));
@@ -210,6 +211,7 @@ mod tests {
                 values: (0..140).map(|n| (n * 37 % 101) as f32 / 101.0).collect(),
             },
             to_prophoto: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            sensor: None,
         };
         let flat = demosaicer.image(gpu, &photo).unwrap();
         for turn in [Turn::Half, Turn::Left, Turn::Right] {
