@@ -9,11 +9,14 @@
 //! the black level taken away and nothing clipped. See the README for how it is to plug into
 //! decoding.
 
+mod denoiser;
+#[cfg(test)]
+mod gpu_tests;
 mod tiling;
 mod weights;
 
+pub use denoiser::{Denoiser, Noise, Packed};
 pub use tiling::Tiling;
-pub use weights::Weights;
 
 /// The trained network that ships with deno. Replace the file to use other weights.
 pub const DEFAULT_WEIGHTS: &[u8] = include_bytes!("../weights/bgp.weights");

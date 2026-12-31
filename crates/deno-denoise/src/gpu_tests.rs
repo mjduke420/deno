@@ -1,0 +1,274 @@
+//! Tests on the graphics card. Kept small: other programs may be using it.
+
+use std::sync::LazyLock;
+use std::time::Instant;
+
+use deno_gpu::Gpu;
+
+use crate::weights::encode;
+use crate::{Denoiser, Noise, Packed, Tiling};
+
+/// One card for all tests, as in the application.
+static CARD: LazyLock<(Gpu, Denoiser)> = LazyLock::new(|| {
+    let gpu = Gpu::new().unwrap();
+    let denoiser = Denoiser::with_default_weights(&gpu).unwrap();
+    (gpu, denoiser)
+});
+
+/// What the exporter wrote: a made up noisy image and what PyTorch made of it.
+struct Reference {
+    width: usize,
+    height: usize,
+    noise: Noise,
+    balance: [f32; 4],
+    /// Only in the tiled one.
+    tiling: Option<Tiling>,
+    input: Vec<f32>,
+    output: Vec<f32>,
+}
+
+fn reference(bytes: &[u8]) -> Reference {
+    assert_eq!(&bytes[..4], b"BGPR");
+    let length = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + length]).unwrap();
+    let four = |name: &str| -> [f32; 4] {
+        let values: Vec<f32> = header[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_f64().unwrap() as f32)
+            .collect();
+        values.try_into().unwrap()
+    };
+    let (width, height) = (
+        header["w"].as_u64().unwrap() as usize,
+        header["h"].as_u64().unwrap() as usize,
+    );
+    let numbers: Vec<f32> = bytes[8 + length..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|four| f32::from_le_bytes(*four))
+        .collect();
+    let count = 4 * width * height;
+    assert_eq!(numbers.len(), 2 * count);
+    Reference {
+        width,
+        height,
+        noise: Noise {
+            a: four("a"),
+            b: four("b"),
+        },
+        balance: four("wb"),
+        tiling: header.get("tile").map(|tile| Tiling {
+            tile: tile.as_u64().unwrap() as usize,
+            overlap: header["overlap"].as_u64().unwrap() as usize,
+            border: header["border"].as_u64().unwrap() as usize,
+        }),
+        input: numbers[..count].to_vec(),
+        output: numbers[count..].to_vec(),
+    }
+}
+
+/// One tile for the whole image and no border: the network exactly as PyTorch ran it.
+const WHOLE: Tiling = Tiling {
+    tile: 1 << 14,
+    overlap: 48,
+    border: 0,
+};
+
+fn worst(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max)
+}
+
+/// The largest difference from PyTorch, and the largest change PyTorch made.
+fn against(bytes: &[u8]) -> (f32, f32) {
+    let (gpu, denoiser) = &*CARD;
+    let reference = reference(bytes);
+    let photo = Packed {
+        values: &reference.input,
+        width: reference.width,
+        height: reference.height,
+    };
+    let tiling = reference.tiling.unwrap_or(WHOLE);
+    let output = denoiser
+        .denoise_with(gpu, photo, reference.noise, reference.balance, tiling)
+        .unwrap();
+    let difference = worst(&output, &reference.output);
+    let change = worst(&reference.input, &reference.output);
+    println!("largest difference from PyTorch: {difference} DN (it changes up to {change} DN)");
+    (difference, change)
+}
+
+#[test]
+fn matches_pytorch() {
+    let (difference, change) = against(include_bytes!("../tests/data/bgp_reference.bin"));
+    assert!(change > 50.0);
+    assert!(difference < 0.05, "{difference}");
+}
+
+/// Tiles, overlaps, weights and the mirrored border all as the lab's `denoise_full`.
+#[test]
+fn tiles_as_the_lab_does() {
+    let (difference, change) = against(include_bytes!("../tests/data/bgp_tiled_reference.bin"));
+    assert!(change > 50.0);
+    assert!(difference < 0.05, "{difference}");
+}
+
+/// A made up photo: gradients, edges and noise, from a fixed seed.
+fn scene(width: usize, height: usize) -> Vec<f32> {
+    let mut seed = 12345_u64;
+    let mut noise = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    (0..4 * width * height)
+        .map(|n| {
+            let (c, x, y) = (n / (width * height), n % width, n / width % height);
+            let edge = if (x / 37 + y / 23) % 2 == 0 {
+                1500.0
+            } else {
+                0.0
+            };
+            let base = 600.0 + 4.0 * x as f32 + edge + 300.0 * c as f32;
+            base + noise() * 2.0 * (20.0 * base + 900.0).sqrt() * 1.7
+        })
+        .collect()
+}
+
+const NOISE: Noise = Noise {
+    a: [20.0; 4],
+    b: [900.0; 4],
+};
+const BALANCE: [f32; 4] = [2.0, 1.0, 1.0, 1.6];
+
+#[test]
+fn gains_of_one_change_nothing() {
+    let (gpu, _) = &*CARD;
+    // Heads that always say keep everything: sigmoid(40) is 1 in f32.
+    let weights = encode(5, &[8, 16], |name, _| {
+        if name.starts_with("heads") && name.ends_with("bias") {
+            40.0
+        } else if name.starts_with("heads") {
+            0.0
+        } else {
+            0.01
+        }
+    });
+    let denoiser = Denoiser::new(gpu, &weights).unwrap();
+    let (width, height) = (100, 70);
+    let input = scene(width, height);
+    let photo = Packed {
+        values: &input,
+        width,
+        height,
+    };
+    let output = denoiser
+        .denoise_with(
+            gpu,
+            photo,
+            NOISE,
+            BALANCE,
+            Tiling {
+                tile: 64,
+                overlap: 8,
+                border: 32,
+            },
+        )
+        .unwrap();
+    let difference = worst(&output, &input);
+    assert!(difference < 0.01, "{difference}");
+}
+
+#[test]
+fn tiles_leave_no_seams() {
+    let (gpu, denoiser) = &*CARD;
+    let (width, height) = (360, 300);
+    let input = scene(width, height);
+    let photo = Packed {
+        values: &input,
+        width,
+        height,
+    };
+    let tiled = denoiser
+        .denoise_with(
+            gpu,
+            photo,
+            NOISE,
+            BALANCE,
+            Tiling {
+                tile: 192,
+                overlap: 48,
+                border: 32,
+            },
+        )
+        .unwrap();
+    let whole = denoiser
+        .denoise_with(
+            gpu,
+            photo,
+            NOISE,
+            BALANCE,
+            Tiling {
+                border: 32,
+                ..WHOLE
+            },
+        )
+        .unwrap();
+    let difference = worst(&tiled, &whole);
+    let mean = tiled
+        .iter()
+        .zip(&whole)
+        .map(|(a, b)| (a - b).abs())
+        .sum::<f32>()
+        / tiled.len() as f32;
+    let change = worst(&input, &whole);
+    println!(
+        "tiled against whole: largest {difference} DN, mean {mean} DN (denoising changes up to {change} DN)"
+    );
+    // The noise here is about 250 DN. Tiles see less around them than the whole photo does, so
+    // they differ a little, but far below the noise: nothing to see at the seams.
+    assert!(difference < 125.0 && mean < 5.0, "{difference} {mean}");
+}
+
+#[test]
+fn bad_input_is_an_error() {
+    let (gpu, denoiser) = &*CARD;
+    let values = vec![100.0; 4 * 8 * 8];
+    let run = |width, noise, balance| {
+        denoiser
+            .denoise_packed(gpu, &values, width, 8, noise, balance)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(run(9, NOISE, BALANCE).contains("as many values"));
+    let negative = Noise {
+        a: [0.0; 4],
+        ..NOISE
+    };
+    assert!(run(8, negative, BALANCE).contains("noise"));
+    assert!(run(8, NOISE, [1.0, f32::NAN, 1.0, 1.0]).contains("white balance"));
+    assert!(Denoiser::new(gpu, b"nonsense").is_err());
+}
+
+/// A 24 megapixel photo. Run by hand: cargo test --release -p deno-denoise -- --ignored --nocapture
+#[test]
+#[ignore]
+fn time_24_megapixels() {
+    let (gpu, denoiser) = &*CARD;
+    let (width, height) = (3000, 2000);
+    let input = scene(width, height);
+    for run in 0..3 {
+        let start = Instant::now();
+        let output = denoiser
+            .denoise_packed(gpu, &input, width, height, NOISE, BALANCE)
+            .unwrap();
+        println!("run {run}: {:.2} s", start.elapsed().as_secs_f64());
+        assert_eq!(output.len(), input.len());
+    }
+}
