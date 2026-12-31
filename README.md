@@ -1,12 +1,12 @@
 # deno
 
-Deno is a RAW file manager and darkroom development tool. Built for Linux first using Rust, with deno you can catalog your shoots, cull them with star ratings, develop the keepers with GPU AI denoise, and batch-export portfolio JPEGs.
+Deno is a RAW file manager and darkroom development tool. Built for Linux first using Rust, with deno you can catalog your shoots, cull them with star ratings, develop the keepers with GPU machine learning denoise, and batch-export portfolio JPEGs.
 
 Non-destructive and reference-in-place: your original RAW files are never modified, moved or copied. Import directly from your Canon camera. Supports CR2 and CR3 RAW formats.
 
 ## Status
 
-Working today: the library, culling, Develop with saved edits, AI denoise, deleting, and exporting
+Working today: the library, culling, Develop with saved edits, denoise, deleting, and exporting
 JPEGs from the command line. Still to come: camera import and exporting from the window. See `docs/plans/roadmap.md`.
 
 Only CR3 files from a Canon EOS R8 have been tested so far. Photos are developed on the graphics
@@ -97,7 +97,7 @@ Turn on **Enable Denoise** in Develop and set the strength. deno measures how no
 
 The denoiser is deno's own. It works on the sensor's values before they are demosaiced, where noise is still
 simple. It splits the photo into bands from fine to coarse and turns each down by an amount between nothing and
-all, so it can take detail away but never paint any. A small network, trained from scratch, decides how much. It
+all, so it can take detail away but never paint any. A small machine learning model, trained from scratch, decides how much. It
 runs as shaders on any graphics card with Vulkan; there is nothing to download.
 
 It was made for the Canon EOS R8. At ISO 102400 fine detail is smeared and deep shadows turn grey, and coloured

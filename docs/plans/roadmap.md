@@ -3,12 +3,12 @@
 A native Linux program for Canon RAW files (CR2 and CR3): catalog, cull, develop and export. Written
 in Rust, with the photo developed on the graphics card.
 
-**Working:** decoding, the develop engine, the library, deleting, Develop with every panel, AI denoise,
+**Working:** decoding, the develop engine, the library, deleting, Develop with every panel, denoise,
 saved edits, undo, presets, and export from the command line.
 
 **Next:** step 12, camera import.
 
-An earlier version of deno, in another language, had camera import, batch export and AI denoise. It
+An earlier version of deno, in another language, had camera import, batch export and denoise. It
 was removed on 2026-12-30 and is in the history at commit `a730d5c`, which the steps below point to
 as the starting point: `git show a730d5c:<path>`.
 
@@ -78,7 +78,7 @@ doesn't is named.
 Test: `cargo test -p deno-export -p deno-app export`
 Depends on: none
 
-### Step 14: AI denoise
+### Step 14: Denoise
 Status: done (2026-12-31). Our own denoiser, BGP-P, written as wgpu compute shaders, so it runs on any card.
 Files: `crates/deno-denoise/src/*.rs` and `*.wgsl`, noise table in `crates/deno-raw/src/noise.rs`
 What it does: works on the packed sensor samples (RGGB, before demosaic), divides by the noise
