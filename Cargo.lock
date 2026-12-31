@@ -859,7 +859,6 @@ version = "0.1.0"
 dependencies = [
  "deno-core",
  "deno-export",
- "deno-gpu",
  "deno-raw",
  "png",
 ]

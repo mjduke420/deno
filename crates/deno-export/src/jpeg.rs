@@ -3,7 +3,7 @@ use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
 use crate::{Error, Finished, exif};
 
-/// The same sRGB profile the Python version embeds.
+/// So that every viewer shows the colours as sRGB.
 const SRGB: &[u8] = include_bytes!("srgb.icc");
 
 /// A finished photo as a JPEG file, with what the camera noted about the shot. `quality` is

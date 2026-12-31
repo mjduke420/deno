@@ -1,4 +1,4 @@
-//! Where thumbnails are kept. The same files the Python version uses: JPEGs of up to 512 pixels.
+//! Where thumbnails are kept. JPEGs of up to 512 pixels.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};

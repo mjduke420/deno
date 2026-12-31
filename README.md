@@ -6,195 +6,129 @@ Non-destructive and reference-in-place: your original RAW files are never modifi
 
 ## Status
 
-There are two versions in this repo.
+Working today: the library, culling, Develop with saved edits, deleting, and exporting JPEGs from the
+command line. Still to come, in this order: camera import, exporting from the window, and AI
+denoise. See `docs/plans/roadmap.md`.
 
-- **Python version** (`main.py`, `core/`, `ui/`): the one you can use today. It has the window, the
-  library, culling, develop with AI denoise, camera import and batch export. It gets no new features.
-- **Rust version** (`crates/`, plan in `docs/plans/rust-rewrite.md`): reads CR2 and CR3 files, renders
-  them with every develop slider, and exports JPEGs from the command line. Its window has the
-  library (folders, filters, ratings, flags, labels, delete) and Develop with every panel but denoise:
-  edits are saved as you go, with undo, presets, and copy and paste between photos. No AI denoise,
-  camera import or exporting from the window yet.
-
-Only CR3 files from a Canon EOS R8 have been tested so far.
+Only CR3 files from a Canon EOS R8 have been tested so far. Photos are developed on the graphics
+card. It is tested on an RTX 3090, and exporting needs about 4 GB of free memory on it.
 
 ### Library
 
-Browse, cull and rate a shoot. Ratings, pick flags and colour labels are applied from
-the keyboard across a whole selection and shown on the thumbnails.
+Browse, cull and rate a shoot. Ratings, pick flags and colour labels are applied from the keyboard
+or a right-click, across a whole selection, and shown on the thumbnails.
 
-![Library module](docs/library.png)
+![Library](docs/library.png)
 
 ### Develop
 
-Histogram with clipping indicators, presets, white balance, tone, presence, GPU AI
-denoise and lens corrections. Sliders render from a GPU-resident proxy, so they keep
-up with the mouse.
+Histogram with clipping lamps, presets, white balance, tone, presence, tone curve, colour mixer,
+colour grading, sharpening, lens corrections and calibration, on the same scales as Lightroom's.
+The photo stays on the graphics card, so it keeps up with the mouse.
 
-![Develop module](docs/develop.png)
+![Develop](docs/develop.png)
 
-## Running the Python version
+## Running it
 
-Set up once with the steps at the top of `requirements-linux.txt`:
-
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements-linux.txt
-.venv/bin/pip install --no-deps nafnetlib==0.1.0
-```
-
-Then:
+You need Linux, a graphics card with Vulkan, and [Rust](https://rustup.rs).
 
 ```bash
-.venv/bin/python main.py            # opens the library
-.venv/bin/python main.py photo.CR3  # opens one file straight into Develop
+cargo run --release -p deno-app              # opens the library
+cargo run --release -p deno-app -- photo.CR3 # opens one photo in Develop
+cargo install --path crates/deno-app         # installs it as deno-app
 ```
 
-On Windows, use `requirements.txt` and `.venv\Scripts\python.exe` instead.
+From the command line:
 
-## Modules
+```bash
+cargo run --release -p deno-cli -- info photo.CR3
+cargo run --release -p deno-cli -- export photo.CR3 out.jpg [--settings-from lightroom.jpg] [--quality 95]
+```
 
-Switch modules with the tabs at the top right, or with the keyboard:
+`--settings-from` takes the settings from a JPEG exported by Lightroom, or an `.xmp` sidecar. Masks,
+healing, crop, grain and vignettes are not carried over, and it says when a file had any. Export
+never replaces a file.
 
-| Key | Module | What it does |
-|-----|--------|--------------|
-| `G` | **Library** | Thumbnail grid, folders, rating and filtering |
-| `D` | **Develop** | Denoise, exposure, lens corrections, presets, single export |
+## Using it
 
-Every panel collapses: click its title bar to fold away a section you aren't using.
+`G` is the Library and `D` is Develop. Click a panel's title to fold it away.
 
 ### Library
 
-- **Add Folder...** (`Ctrl+O`) catalogs a folder recursively. Re-scanning is safe: it
-  refreshes file metadata and *never* touches your ratings or edits.
-- **Import from Camera...** (`Ctrl+Shift+I`) opens by itself when a camera is connected over
-  USB or a memory card is inserted (Linux). This is the one time deno copies files: it copies
-  new RAW files off the camera into dated folders such as `2026 July/2026_07_20`, and checks
-  each copy against the original. Nothing on the camera is changed or deleted.
-- **File > Import Settings...** sets the destination (`Desktop/RAW` at first), how folders are
-  laid out, and whether the panel opens by itself.
+- **Add Folder...** (`Ctrl+O`, or drop a folder on the window) catalogs a folder and everything in it.
+  Doing it again is safe: only new and changed files are read, and ratings and edits are never touched.
+- Right-click a folder to look for new photos, or to remove it from deno.
+- Select several photos with `Ctrl`+click, `Shift`+click, `Ctrl+A` or by dragging a box.
 - Filter by folder, minimum star rating, flag and colour label.
-- **Batch Export** sends either the selected photos or everything matching the current
-  filter to a folder of JPEGs, each rendered with its own saved adjustments.
 
-Culling keys (apply to the whole selection):
-
-| Keys | Action |
+| Keys | Action, on the whole selection |
 |------|--------|
 | `0` to `5` | Set star rating |
 | `P` / `X` / `U` | Pick / reject / unflag |
 | `6` `7` `8` `9` | Red / yellow / green / blue label |
 | `` ` `` | Clear colour label |
+| `Del` | Delete |
 | `Enter` or double-click | Open in Develop |
+
+**Delete asks every time.** Either the RAW files go to the desktop's Trash, from where they can be
+restored, or they are only taken out of deno and stay where they are. A JPEG or `.xmp` beside a photo
+is left alone. This needs `gio`, which is part of GLib.
 
 ### Develop
 
-Adjustments are saved per photo automatically: switching photos, returning to the
-library, or quitting all save your edits to the catalog first.
+Edits are saved as you go, for each photo.
 
-- **AI Denoise** runs NAFNet-SIDD on the GPU (~19s for a 24MP frame on an RTX 3090).
-  The result is kept on disk, so reopening the photo brings it straight back.
-- **Presets** save the current adjustments under a name and apply them to any other
-  photo. Saving over an existing name replaces it. Presets live in the catalog, so
-  they are shared across every folder in your library.
-- **Tone Curve, Color Mixer, Color Grading, Detail and Calibration** work on the same scales
-  as Lightroom's.
-- **Settings from Lightroom File...** (`Ctrl+L`) reads the settings stored in a JPEG exported by
-  Lightroom, or an `.xmp` sidecar. Masks, healing, crop, grain and vignettes are not carried
-  over; the status bar says when a file had any.
-- `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo, `Ctrl+Shift+C` / `Ctrl+Shift+V` copy and paste
-  settings, `Ctrl+Shift+R` resets. The filmstrip below the photo switches photos.
-- `\` toggles the before/after view.
-- **Double-click** the photo to switch between fitting the window and 100%. Zoomed in,
-  the view re-renders from every pixel of the photo (this needs a CUDA GPU; without one
-  it stays at preview resolution).
-- **Highlights** and **Shadows** move whole regions and keep the texture inside them.
-  RAW files start from a colour profile fitted to Lightroom's output, with lens corrections
-  for the lenses it knows (RF50mm F1.8 and RF100-400mm).
-- Photos edited before that engine existed keep their old look. **Update to new tone
-  engine**, at the top of the Basic panel, moves one over with its slider values intact.
-- Batch export includes AI denoise for photos that have it on, using the stored result
-  when there is one and running the model when there isn't.
+| Keys | Action |
+|------|--------|
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
+| `\` | Before and after |
+| `Ctrl+Shift+R` | Reset every setting; the rating stays |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy / paste settings, also onto a selection in the Library |
+| Left / right | Previous / next photo |
+| Double-click the photo | Fit the window, or 100% |
+| Double-click a slider | Put it back |
+
+Presets save the current settings under a name, for any other photo. Photos start from a colour
+profile fitted to Lightroom's output, with lens corrections for the lenses it knows (RF50mm F1.8 and
+RF100-400mm).
 
 ## Where your data lives
 
 ```
-~/RawDenoise/        (Windows: %LOCALAPPDATA%\RawDenoise\)
-  catalog.db     <- folders, photos, ratings, flags, labels, per-photo edits, presets
-  thumbs/        <- cached grid thumbnails (safe to delete; they regenerate)
-  denoise/       <- AI denoise results, up to 20 GB (safe to delete; re-run to rebuild)
-models/          <- in the repo: NAFNet denoise weights (~443 MB, downloaded on first denoise)
+~/RawDenoise/
+  catalog.db     <- folders, photos, ratings, flags, labels, edits, presets
+  thumbs/        <- thumbnails (safe to delete; they are made again)
 ```
 
-**`catalog.db` is the only irreplaceable file:** it holds every rating and edit you've
-made. Back it up. Deleting `thumbs/` only costs regeneration time.
+**`catalog.db` is the only irreplaceable file:** it holds every rating and edit you've made. Back it
+up. A catalog from an earlier version of deno is copied to `catalog-before-rust.db` before it is first
+opened. `--library <folder>` uses another folder.
 
-## Supported formats
+## Speed
 
-The Rust version reads CR2 and CR3. The Python version also opens ORF, NEF, ARW, DNG, RAF,
-RW2, PEF and SRW, but only CR3 has been tested. JPEGs and other images in the same folders
-are ignored; JPEG is what deno exports.
+Measured at 1920x1080 on an RTX 3090, with 24 megapixel photos:
 
-## Performance notes
-
-**Browsing.** The grid runs on the full-size JPEG preview embedded in each RAW
-(~0.1s per photo) rather than a full demosaic decode (~1s). Thumbnails generate
-lazily as you scroll and are cached to disk; decoded pixmaps are held in a bounded
-LRU so memory doesn't grow with library size. Cataloging runs about 0.17s per photo,
-so a shoot of 100 to 250 photos takes 20 to 45 seconds.
-
-**Editing.** Sliders render from a screen-resolution proxy kept resident on the GPU,
-so adjusting exposure doesn't reprocess 24 megapixels on the CPU. Measured on a 24MP
-frame with an RTX 3090:
-
-| | per slider tick |
+| | |
 |---|---|
-| Full-resolution CPU (the naive approach) | 2380 ms |
-| CPU, screen-resolution proxy | 163 ms |
-| **GPU, resident proxy** | **4.8 ms** (206 fps) |
+| Moving a slider, every slider in use | 4 ms to render, 10 ms for the whole frame |
+| Exporting a photo | about 1 s |
+| Scrolling past 5399 photos | 10 ms a frame |
+| Looking for new photos when there are none | 0.08 s |
 
-These figures are for the older engines. The current engine takes about 40 ms per slider move
-in the full window, histogram and painting included.
-
-Lens corrections, which additionally resample the image, run at ~15 ms (68 fps).
-Without CUDA the renderer falls back to the CPU proxy automatically.
-
-Develop always works from the RAW decode, never the embedded JPEG. The preview has at least
-one rendered pixel per screen pixel. Export always renders the full-resolution image. Both
-run `core/develop_engine.py`, on the GPU when there is one. Its numbers live in
-`core/profile.npz`, which `tools/fit_profile.py` fits to pairs of a RAW and its Lightroom
-export. Photos on the second engine use `core/tone_engine.py`. Photos still on the legacy
-tone engine export through the CPU code in `core/tone_pipeline.py`, exactly as before;
-its GPU preview, and the one for `core/lens_correction.py`, are held to the CPU versions
-by parity tests.
-
-## Rust version
-
-The rewrite lives in `crates/`; the plan and its state are in `docs/plans/rust-rewrite.md`.
+## Developing deno
 
 ```bash
 cargo test --workspace                                # quick tests
-cargo test --release --workspace -- --include-ignored # also against the Python version and the real catalog
-cargo run --release -p deno-app                       # the window; add a photo to open it at once
-cargo run --release -p deno-cli -- info photo.CR3
-cargo run --release -p deno-cli -- export photo.CR3 out.jpg [--settings-from lightroom.jpg] [--quality 95]
+cargo test --release --workspace -- --include-ignored # also with real photos and recorded renders
 ```
 
-The second needs the recorded references: see `tests/reference/README.md`. `--settings-from`
-takes a Lightroom JPEG or `.xmp` sidecar.
+The second needs files that are not in this repo: see `crates/deno-reference/README.md`.
 
-The window uses the Python version's catalog and thumbnails in `~/RawDenoise`. Before it first opens
-the catalog it copies it to `catalog-before-rust.db` in the same folder.
-
-Keys in Develop: `Ctrl+Z` undo, `Ctrl+Shift+Z` redo, `\` before and after, `Ctrl+Shift+R` reset,
-`Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste settings (also in the Library, onto a selection).
-
-Delete asks each time: move the RAW files to the desktop's Trash (needs `gio`, part of GLib), or only
-take them out of deno. The Python version doesn't know which photos were only taken out, so a rescan
-there adds them again.
-
-## Tests
-
-```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest tests/ -q
-```
+    crates/deno-core       settings, catalog, scanning, deleting, Lightroom settings
+    crates/deno-raw        decoding and demosaicing
+    crates/deno-gpu        what the shaders run on
+    crates/deno-engine     the develop engine and lens corrections, as WGSL shaders
+    crates/deno-export     from a RAW file and its edits to a finished JPEG
+    crates/deno-app        the window
+    crates/deno-cli        the command line
+    crates/deno-reference  reads the recorded renders, for tests

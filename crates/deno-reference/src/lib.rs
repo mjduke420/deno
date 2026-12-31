@@ -1,4 +1,4 @@
-//! What the Python version rendered, recorded by `tools/make_reference.py`. For tests only, so
+//! Reference renders recorded from an earlier version of deno: see README.md. For tests only, so
 //! anything wrong with the files is a panic that says what to do about it.
 
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ pub fn all() -> Vec<Reference> {
     // Written last, so it is only there when the set is complete.
     assert!(
         folder.join("manifest.json").exists(),
-        "no references in {}: run `.venv/bin/python -m tools.make_reference`",
+        "no reference renders in {}: see crates/deno-reference/README.md",
         folder.display()
     );
     let mut found: Vec<Reference> = std::fs::read_dir(&folder)

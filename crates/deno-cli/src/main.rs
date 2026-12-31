@@ -10,13 +10,11 @@ use std::time::Instant;
 use deno_core::lightroom;
 use deno_core::settings::EditState;
 use deno_export::Renderer;
-use deno_gpu::Gpu;
-use deno_raw::{Demosaicer, Image, RawPhoto};
+use deno_raw::{Image, RawPhoto};
 
 const USAGE: &str = "\
 deno-cli info <photo>               what the file says about the shot
 deno-cli half <photo> <out.png>     the undeveloped photo at half size, for a look
-deno-cli demosaic <photo> <out.npy>  the undeveloped photo at full size, for tools/demosaic_sheet.py
 deno-cli export <photo> <out.jpg> [--settings-from <jpg or xmp>] [--quality <1 to 100>]
                                     the finished photo, with a Lightroom file's settings if given";
 const DEFAULT_QUALITY: u8 = 95;
@@ -27,7 +25,6 @@ fn main() -> ExitCode {
     let result = match arguments[..] {
         ["info", photo] => info(Path::new(photo)),
         ["half", photo, out] => half(Path::new(photo), Path::new(out)),
-        ["demosaic", photo, out] => demosaic(Path::new(photo), Path::new(out)),
         ["export", photo, out, ref options @ ..] => match ExportOptions::parse(options) {
             Some(options) => export(Path::new(photo), Path::new(out), &options),
             None => return usage(),
@@ -138,46 +135,10 @@ fn half(photo: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     write_png(create(out)?, &image)
 }
 
-fn demosaic(photo: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
-    let raw = read(photo)?;
-    let gpu = Gpu::new()?;
-    let demosaicer = Demosaicer::new(&gpu)?;
-    let start = Instant::now();
-    let image = demosaicer.image(&gpu, &raw)?;
-    println!(
-        "full size in {} ms, copying included, on {}",
-        start.elapsed().as_millis(),
-        gpu.name
-    );
-    write_npy(create(out)?, &image)
-}
-
 /// Never replaces a file: a slip of the keyboard must not cost a photo.
 fn create(path: &Path) -> Result<BufWriter<File>, String> {
     let file = File::create_new(path).map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(BufWriter::new(file))
-}
-
-/// Linear ProPhoto, 16-bit, as a NumPy array.
-fn write_npy(mut out: impl Write, image: &Image) -> Result<(), Box<dyn Error>> {
-    let mut header = format!(
-        "{{'descr': '<u2', 'fortran_order': False, 'shape': ({}, {}, 3), }}",
-        image.height, image.width
-    );
-    // The format wants the data to start at a multiple of 64 bytes, after a line break.
-    let length = (header.len() + 11).next_multiple_of(64) - 10;
-    header = format!("{header:<0$}\n", length - 1);
-    out.write_all(b"\x93NUMPY\x01\x00")?;
-    out.write_all(&u16::try_from(header.len())?.to_le_bytes())?;
-    out.write_all(header.as_bytes())?;
-    let bytes: Vec<u8> = image
-        .pixels
-        .as_flattened()
-        .iter()
-        .flat_map(|value| ((value * 65535.0 + 0.5) as u16).to_le_bytes())
-        .collect();
-    out.write_all(&bytes)?;
-    Ok(out.flush()?)
 }
 
 /// As 8-bit sRGB, colours outside it clipped.

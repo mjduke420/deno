@@ -1,4 +1,4 @@
-//! Every stage of the engine against what the Python version recorded.
+//! Every stage of the engine against recorded renders: see crates/deno-reference/README.md.
 
 mod common;
 
@@ -42,7 +42,7 @@ fn small(reference: &Reference, file: &str) -> Photo {
 }
 
 #[test]
-#[ignore = "needs the recorded references: see tests/reference/README.md"]
+#[ignore = "needs the recorded references: see crates/deno-reference/README.md"]
 fn stages_match() {
     let mut worst = 0.0_f64;
     for reference in deno_reference::all() {
@@ -86,7 +86,7 @@ fn stages_match() {
 }
 
 #[test]
-#[ignore = "needs the recorded references: see tests/reference/README.md"]
+#[ignore = "needs the recorded references: see crates/deno-reference/README.md"]
 fn every_control_matches_at_both_ends() {
     let (mut worst, mut compared) = (0.0_f64, 0);
     for reference in deno_reference::all() {
@@ -123,7 +123,7 @@ fn every_control_matches_at_both_ends() {
 }
 
 #[test]
-#[ignore = "needs the recorded references: see tests/reference/README.md"]
+#[ignore = "needs the recorded references: see crates/deno-reference/README.md"]
 fn full_size_matches_from_the_same_decode() {
     let mut worst = 0.0_f64;
     for reference in deno_reference::all() {

@@ -1,5 +1,4 @@
-//! The numbers fitted to Lightroom's exports: `core/profile.npz`, repacked by
-//! `tools/export_profile.py`.
+//! The numbers fitted to Lightroom's exports, in `profile.bin`.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;

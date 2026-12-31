@@ -143,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn point_curves_match_python() {
+    fn point_curves_match_what_was_recorded() {
         close(
             &[(0.0, 0.0), (64.0, 44.0), (192.0, 214.0), (255.0, 255.0)],
             &[

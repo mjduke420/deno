@@ -1,7 +1,6 @@
 //! What a lens does to a photo, and the numbers `shaders/lens.wgsl` needs to undo it.
 //!
-//! The profiles were measured by `tools/fit_profile.py` from RAWs and the versions of them
-//! Lightroom had corrected.
+//! The profiles were measured from RAWs and the versions of them Lightroom had corrected.
 
 use deno_core::settings::LensSettings;
 use deno_gpu::{Error, Gpu, Kernel, Pass};

@@ -1,4 +1,4 @@
-//! Full-size decodes against the Python version's. The two fill in missing colours differently
+//! Full-size decodes against recorded ones from LibRaw. The two fill in missing colours differently
 //! (RCD here, AHD there), so single pixels may differ, but not the photo as a whole.
 
 use std::time::Instant;
@@ -7,7 +7,7 @@ use deno_gpu::Gpu;
 use deno_raw::{Demosaicer, read};
 
 #[test]
-#[ignore = "needs the recorded references: see tests/reference/README.md"]
+#[ignore = "needs the recorded references: see crates/deno-reference/README.md"]
 fn colours_match_and_it_is_quick() {
     let gpu = Gpu::new().unwrap();
     let demosaicer = Demosaicer::new(&gpu).unwrap();
