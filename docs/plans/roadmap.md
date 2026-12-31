@@ -79,15 +79,23 @@ Test: `cargo test -p deno-export -p deno-app export`
 Depends on: none
 
 ### Step 14: AI denoise
-Files: `crates/deno-denoise/src/*.rs`
-Do: NAFNet (SIDD) through ONNX Runtime, on overlapping tiles of 512 pixels with 32 of overlap, blended with a
-feathered mask, then matched to the photo's own colour at large scale. Work in 12 bits with a gamma
-of 2.2: 8 bits shows steps in dark walls. Keep results on disk, up to 20 GB, named as thumbnails are.
-Start from: `core/denoise.py` and `core/denoise_cache.py`
-Acceptance: no tile seams on a plain wall at 4 times the contrast; without ONNX Runtime the app still
-runs and says why Denoise is off; a photo with denoise on can be exported.
-Test: `cargo test -p deno-denoise -- --include-ignored`
-Depends on: none. The weights first have to be converted to ONNX, once.
+Status: done (branch feat/denoise, 2026-12-31). NAFNet and ONNX Runtime were replaced by our own
+denoiser, BGP-P, written as wgpu compute shaders, so it runs on any card.
+Files: `crates/deno-denoise/src/*.rs` and `*.wgsl`, noise table in `crates/deno-raw/src/noise.rs`
+What it does: works on the packed sensor samples (RGGB, before demosaic), divides by the noise
+measured for the R8 at the photo's ISO (shot noise, read noise from the file's optical black), runs
+a band pyramid with a gain per band that is bounded and is exactly 1 where it does nothing, and a
+small learned network that picks the gains. One set of weights for every ISO. Tiles of 512 with a
+32 pixel halo, mirrored at the photo edge. Weights: `crates/deno-denoise/weights/denoise.weights`
+(lab name bgppw_v1, 2.55M parameters, trained on Mat's own photos; see the lab REPORT.md before
+publishing). 24 MP in about 1.9 s on an RTX 3090, 1.3 GB of card memory.
+In the app: Develop, Denoise panel (on/off and amount). Export: `deno-cli export ... --denoise 1`.
+Denoised photos are kept on disk in the library's denoise folder.
+Acceptance: no tile seams on a plain wall at 4 times the contrast (checked in the lab against a
+Python reference, gpu_tests.rs); a photo with denoise on can be exported.
+Test: `cargo test -p deno-denoise -- --include-ignored` (the ignored tests need a GPU)
+Not done: the panel was never seen on a screen in these sessions (no display); no comparison with
+Lightroom yet; other cameras use the R8 table and are untested.
 
 ### Step 15: Packaging
 Files: `packaging/`, `README.md`
