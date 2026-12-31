@@ -8,6 +8,7 @@ description = "deno's window"
 [dependencies]
 bytemuck.workspace = true
 deno-core.workspace = true
+deno-denoise.workspace = true
 deno-engine.workspace = true
 deno-export.workspace = true
 deno-gpu.workspace = true

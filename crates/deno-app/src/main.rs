@@ -4,6 +4,7 @@
 
 mod app;
 mod ask;
+mod denoising;
 mod editor;
 mod folders;
 mod grid;

@@ -23,8 +23,13 @@ pub struct Preview {
     engine: Engine,
     window: RenderState,
     source: Option<(Photo, Lens)>,
-    /// Straightened copies at the sizes last used, which a slider does not change.
-    straight: Vec<(LensSettings, Photo)>,
+    /// The same photo denoised at the strength last blended, shown when denoise is on.
+    denoised: Option<Photo>,
+    /// Goes up when the denoised photo changes, so that it is shown.
+    generation: u64,
+    /// Straightened copies at the sizes last used, which a slider does not change, and
+    /// whether each is of the denoised photo.
+    straight: Vec<(LensSettings, bool, Photo)>,
     texture: Option<TextureId>,
     shown: Option<Shown>,
     moved: Instant,
@@ -40,6 +45,7 @@ pub struct Preview {
 struct Shown {
     size: [u32; 2],
     edits: EditState,
+    generation: u64,
 }
 
 /// What to do about the picture on screen.
@@ -78,6 +84,8 @@ impl Preview {
             gpu,
             window,
             source: None,
+            denoised: None,
+            generation: 0,
             straight: Vec::new(),
             texture: None,
             shown: None,
@@ -91,6 +99,7 @@ impl Preview {
 
     pub fn open(&mut self, photo: Photo, lens: Lens) {
         self.source = Some((photo, lens));
+        self.denoised = None;
         self.straight.clear();
         self.shown = None;
         self.retry = None;
@@ -101,12 +110,33 @@ impl Preview {
 
     pub fn close(&mut self) {
         self.source = None;
+        self.denoised = None;
         self.straight.clear();
         self.shown = None;
         self.retry = None;
         self.problem = None;
         self.counting.clear();
         self.tones = None;
+    }
+
+    /// The open photo denoised, to show while denoise is on, or None to show it as it is.
+    pub fn set_denoised(&mut self, photo: Option<Photo>) {
+        self.denoised = photo;
+        self.straight.retain(|(_, denoised, _)| !denoised);
+        self.generation += 1;
+    }
+
+    /// The photo to start from with these edits.
+    fn uses_denoised(&self, edits: &EditState) -> bool {
+        edits.denoise_enabled && self.denoised.is_some()
+    }
+
+    /// What is on screen, unless the denoised photo changed under it.
+    fn current(&self) -> Option<&Shown> {
+        let generation = self.generation;
+        self.shown
+            .as_ref()
+            .filter(|shown| shown.generation == generation)
     }
 
     /// The zoom or the window's size changed.
@@ -159,7 +189,7 @@ impl Preview {
         if changed {
             self.moved = now;
         }
-        match plan(self.shown.as_ref(), edits, wanted, fitted, now - self.moved) {
+        match plan(self.current(), edits, wanted, fitted, now - self.moved) {
             Plan::Nothing => None,
             Plan::Wait(time) => Some(time),
             Plan::Render(size) => match self.render(edits, size) {
@@ -168,6 +198,7 @@ impl Preview {
                     self.shown = Some(Shown {
                         size,
                         edits: edits.clone(),
+                        generation: self.generation,
                     });
                     (size != wanted).then_some(SETTLE)
                 }
@@ -188,13 +219,14 @@ impl Preview {
 
     /// Whether what is on screen is as sharp as it will get.
     pub fn is_finished(&self, edits: &EditState, wanted: [u32; 2]) -> bool {
-        let shown = self.shown.as_ref();
+        let shown = self.current();
         shown.is_some_and(|shown| shown.size == wanted && shown.edits == *edits)
             && self.counting.is_empty()
     }
 
     fn render(&mut self, edits: &EditState, size: [u32; 2]) -> Result<(), Error> {
-        let straight = self.straight(&edits.lens, size)?;
+        let denoised = self.uses_denoised(edits);
+        let straight = self.straight(&edits.lens, denoised, size)?;
         let developed = self
             .engine
             .develop(&self.gpu, &straight, &edits.tone, &edits.look)?;
@@ -211,27 +243,35 @@ impl Preview {
         Ok(())
     }
 
-    fn straight(&mut self, settings: &LensSettings, size: [u32; 2]) -> Result<Photo, Error> {
-        let known = self
-            .straight
-            .iter()
-            .position(|(lens, photo)| lens == settings && [photo.width, photo.height] == size);
+    fn straight(
+        &mut self,
+        settings: &LensSettings,
+        denoised: bool,
+        size: [u32; 2],
+    ) -> Result<Photo, Error> {
+        let known = self.straight.iter().position(|(lens, is_denoised, photo)| {
+            lens == settings && *is_denoised == denoised && [photo.width, photo.height] == size
+        });
         let found = match known {
             Some(index) => self.straight.remove(index),
             None => {
                 let Some((photo, lens)) = &self.source else {
                     return Err(Error::Failed("no photo is open".into()));
                 };
+                let photo = match &self.denoised {
+                    Some(clean) if denoised => clean,
+                    _ => photo,
+                };
                 let small = self.engine.reduced(&self.gpu, photo, size[0], size[1])?;
                 let straight = self
                     .engine
                     .correct_lens(&self.gpu, &small, lens, settings)?;
-                (settings.clone(), straight)
+                (settings.clone(), denoised, straight)
             }
         };
         // The latest first; the second is for going back and forth between a quick render and a
         // sharp one.
-        let photo = found.1.clone();
+        let photo = found.2.clone();
         self.straight.insert(0, found);
         self.straight.truncate(2);
         Ok(photo)
@@ -249,6 +289,7 @@ mod tests {
         Shown {
             size,
             edits: EditState::default(),
+            generation: 0,
         }
     }
 

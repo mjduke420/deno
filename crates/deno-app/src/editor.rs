@@ -140,6 +140,11 @@ impl Editor {
         }
     }
 
+    /// The open photo's edits, even while the photo is shown as it was before them.
+    pub fn edits(&self) -> Option<&EditState> {
+        Some(&self.open.as_ref()?.history.edits)
+    }
+
     /// For `--timings`: other edits, which are never saved.
     pub fn try_out(&mut self, edits: EditState) {
         if let Some(open) = &mut self.open {

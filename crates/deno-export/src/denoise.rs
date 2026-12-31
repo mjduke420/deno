@@ -17,8 +17,9 @@ static WEIGHTS: LazyLock<[u8; 32]> =
     LazyLock::new(|| Sha256::digest(deno_denoise::DEFAULT_WEIGHTS).into());
 
 /// The photo's packed sensor values at full strength (see `Sensor::packed`), from `cache` if
-/// it holds them, else from the network, then kept in `cache`.
-pub(crate) fn full_strength(
+/// it holds them, else from the network, then kept in `cache` (see
+/// `deno_core::denoised::path_for`). The window uses this with its own card.
+pub fn full_strength(
     gpu: &Gpu,
     denoiser: &Denoiser,
     sensor: &Sensor,
@@ -56,12 +57,7 @@ pub(crate) fn full_strength(
 }
 
 /// `photo` with `amount` of `denoised` blended in, ready to demosaic.
-pub(crate) fn blended(
-    photo: &RawPhoto,
-    sensor: &Sensor,
-    denoised: &[f32],
-    amount: f64,
-) -> RawPhoto {
+pub fn blended(photo: &RawPhoto, sensor: &Sensor, denoised: &[f32], amount: f64) -> RawPhoto {
     let packed = sensor.blend(denoised, amount as f32);
     RawPhoto {
         metadata: photo.metadata.clone(),

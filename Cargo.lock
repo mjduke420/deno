@@ -839,6 +839,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "deno-core",
+ "deno-denoise",
  "deno-engine",
  "deno-export",
  "deno-gpu",

@@ -15,6 +15,7 @@ use deno_gpu::Gpu;
 use deno_raw::{Demosaicer, Metadata, RawPhoto, Sensor};
 use rayon::prelude::*;
 
+pub use denoise::{blended, full_strength};
 pub use jpeg::jpeg;
 
 #[derive(Debug, thiserror::Error)]
