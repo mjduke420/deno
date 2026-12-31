@@ -1,5 +1,8 @@
 //! Reads and renders photos from the command line, for tests and comparisons.
 
+mod npy;
+mod rendered;
+
 use std::error::Error;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -19,7 +22,17 @@ deno-cli export <photo> <out.jpg> [--settings-from <jpg or xmp>] [--quality <1 t
                 [--denoise <0 to 1>] [--library <folder>]
                                     the finished photo, with a Lightroom file's settings if given,
                                     denoised by the amount given, keeping the denoised photo in
-                                    the library's denoise folder if given";
+                                    the library's denoise folder if given
+
+Internal, for the lab, which may change at any time:
+deno-cli denoised-bayer <photo> <out.npy>
+                                    packed sensor values denoised at full strength
+deno-cli rendered-bayer <reference raw> <bayer.npy> <settings.npy> <out.npy>
+                                    packed crops (float32 (N, 4, H, W), DN less black) developed
+                                    with deno's default settings, no lens correction and a fixed
+                                    exposure; settings (float32 (N, 4)) per crop: white DN, red
+                                    and blue balance (green 1), exposure stops; colour matrix
+                                    from the reference; out: 16-bit sRGB (N, 2H, 2W, 3)";
 const DEFAULT_QUALITY: u8 = 95;
 
 fn main() -> ExitCode {
@@ -32,8 +45,14 @@ fn main() -> ExitCode {
             Some(options) => export(Path::new(photo), Path::new(out), &options),
             None => return usage(),
         },
-        // For the lab, to hold against its own denoising: not in the usage.
+        // For the lab: listed as internal in the usage.
         ["denoised-bayer", photo, out] => denoised_bayer(Path::new(photo), Path::new(out)),
+        ["rendered-bayer", reference, bayer, settings, out] => rendered::rendered_bayer(
+            Path::new(reference),
+            Path::new(bayer),
+            Path::new(settings),
+            Path::new(out),
+        ),
         _ => return usage(),
     };
     match result {
@@ -177,28 +196,8 @@ fn denoised_bayer(photo: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
         start.elapsed().as_millis(),
         renderer.gpu.name
     );
-    write_npy(&mut target, &values, [4, sensor.height, sensor.width])?;
+    npy::write_f32(&mut target, &values, &[4, sensor.height, sensor.width])?;
     Ok(target.flush()?)
-}
-
-/// NumPy's format 1.0: a header saying type and shape, then the values.
-fn write_npy(out: &mut impl Write, values: &[f32], shape: [usize; 3]) -> std::io::Result<()> {
-    let [planes, height, width] = shape;
-    let mut header = format!(
-        "{{'descr': '<f4', 'fortran_order': False, 'shape': ({planes}, {height}, {width}), }}"
-    );
-    // Magic, version and length take 10 bytes; the whole header is a multiple of 64.
-    while (10 + header.len() + 1) % 64 != 0 {
-        header.push(' ');
-    }
-    header.push('\n');
-    out.write_all(b"\x93NUMPY\x01\x00")?;
-    out.write_all(&(header.len() as u16).to_le_bytes())?;
-    out.write_all(header.as_bytes())?;
-    for value in values {
-        out.write_all(&value.to_le_bytes())?;
-    }
-    Ok(())
 }
 
 fn info(photo: &Path) -> Result<(), Box<dyn Error>> {
@@ -258,24 +257,6 @@ fn write_png(out: impl Write, image: &Image) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn npy_files_have_numpys_header() {
-        let mut out = Vec::new();
-        write_npy(&mut out, &[1.0, -2.5], [1, 1, 2]).unwrap();
-        assert_eq!(&out[..8], b"\x93NUMPY\x01\x00");
-        let length = usize::from(u16::from_le_bytes([out[8], out[9]]));
-        assert_eq!((10 + length) % 64, 0);
-        let header = std::str::from_utf8(&out[10..10 + length]).unwrap();
-        assert!(
-            header.starts_with("{'descr': '<f4', 'fortran_order': False, 'shape': (1, 1, 2), }")
-        );
-        assert!(header.ends_with('\n'));
-        assert_eq!(
-            &out[10 + length..],
-            [1.0_f32, -2.5].map(f32::to_le_bytes).as_flattened()
-        );
-    }
 
     #[test]
     fn denoise_takes_an_amount_from_0_to_1() {

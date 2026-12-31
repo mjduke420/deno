@@ -73,6 +73,27 @@ impl Renderer {
         edits: &EditState,
         kept: Option<&Path>,
     ) -> Result<Finished, Error> {
+        let (width, height) = photo.size();
+        let rgb = self
+            .values_kept(photo, edits, kept)?
+            .into_par_iter()
+            .map(|value| (value * 255.0 + 0.5) as u8)
+            .collect();
+        Ok(Finished { width, height, rgb })
+    }
+
+    /// As `render`, but the finished sRGB values as they are, 0..1 and gamma encoded, three
+    /// per pixel row by row, before they are rounded to 8 bits. For measuring renders.
+    pub fn render_values(&self, photo: &RawPhoto, edits: &EditState) -> Result<Vec<f32>, Error> {
+        self.values_kept(photo, edits, None)
+    }
+
+    fn values_kept(
+        &self,
+        photo: &RawPhoto,
+        edits: &EditState,
+        kept: Option<&Path>,
+    ) -> Result<Vec<f32>, Error> {
         let denoised;
         let photo = if edits.denoise_enabled {
             // Better no file than a noisy one that looks finished.
@@ -99,7 +120,7 @@ impl Renderer {
         denoise::full_strength(&self.gpu, denoiser, sensor, kept)
     }
 
-    fn develop(&self, photo: &RawPhoto, edits: &EditState) -> Result<Finished, Error> {
+    fn develop(&self, photo: &RawPhoto, edits: &EditState) -> Result<Vec<f32>, Error> {
         let (width, height) = photo.size();
         let decoded = Photo {
             width: width as u32,
@@ -115,13 +136,7 @@ impl Renderer {
         let developed = self
             .engine
             .develop(&self.gpu, &straight, &edits.tone, &edits.look)?;
-        let rgb = self
-            .gpu
-            .read(&developed.pixels)?
-            .into_par_iter()
-            .map(|value| (value * 255.0 + 0.5) as u8)
-            .collect();
-        Ok(Finished { width, height, rgb })
+        Ok(self.gpu.read(&developed.pixels)?)
     }
 }
 
