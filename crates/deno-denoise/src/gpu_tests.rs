@@ -30,6 +30,11 @@ static KNOWN: LazyLock<Denoiser> = LazyLock::new(|| {
     Denoiser::new(&CARD.0, include_bytes!("../tests/data/known.weights")).unwrap()
 });
 
+/// As KNOWN, with the mix (`mix_w`) set to seeded values in -0.5..0.5, so that it moves the
+/// output (by 39 DN on average on the test image). Not a trained mix net.
+static MIX: LazyLock<Denoiser> =
+    LazyLock::new(|| Denoiser::new(&CARD.0, include_bytes!("../tests/data/mix.weights")).unwrap());
+
 /// What the exporter wrote: a made up noisy image and what PyTorch made of it.
 struct Reference {
     width: usize,
@@ -199,6 +204,21 @@ fn known_noise_matches_pytorch() {
     assert!(largest < 0.2 && mean < 0.002, "{largest} {mean}");
     let (largest, _) = inside(&KNOWN, bytes, 16);
     assert!(largest < 0.02, "{largest}");
+}
+
+/// Noise power from the model with the mix: as for noise from the model alone.
+#[test]
+fn mix_matches_pytorch() {
+    let bytes = include_bytes!("../tests/data/mix_reference.bin");
+    let (difference, change) = against(&MIX, bytes);
+    assert!(change > 50.0);
+    assert!(difference < 0.2, "{difference}");
+    // The log of the ratio of the two noise powers carries float rounding a little further than
+    // noise from the model alone (mean 0.004 DN here against 0.0006), next to a 39 DN effect.
+    let (largest, mean) = inside(&MIX, bytes, 0);
+    assert!(largest < 0.2 && mean < 0.01, "{largest} {mean}");
+    let (largest, mean) = inside(&MIX, bytes, 16);
+    assert!(largest < 0.1 && mean < 0.01, "{largest} {mean}");
 }
 
 #[test]

@@ -8,6 +8,9 @@ struct Level {
     // For noise from the model: the noise power of each DCT coefficient of this band, u * 4 + v,
     // for unit noise.
     gain: array<vec4<f32>, 4>,
+    // For the mix: the weight of log(v seen against the pilot / v from the model) in each
+    // coefficient's logit, u * 4 + v.
+    mix: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0) var<uniform> level: Level;
@@ -18,6 +21,8 @@ struct Level {
 // For BGPP: the pilot's coefficients, and the logits the heads add to the Wiener gains.
 @group(0) @binding(4) var<storage, read_write> spare: array<f32>;
 @group(0) @binding(5) var<storage, read> nudges: array<f32>;
+// For noise from the model: the noise variance of the band's pixels, one per pixel and channel.
+@group(0) @binding(6) var<storage, read> variance: array<f32>;
 
 // 1 4 6 4 1, over 16.
 const BLUR = array(0.0625, 0.25, 0.375, 0.25, 0.0625);
@@ -206,29 +211,33 @@ fn wiener(@builtin(global_invocation_id) id: vec3<u32>) {
     let channel = id.y / windows.y;
     let p = id.y % windows.y;
     let q = id.x;
+    shrink(id.y * windows.x + q, channel, p, q, seen(channel, p, q), 0.0);
+}
+
+// The noise power seen against the pilot: down the column, the mean of the sums along the rows
+// in `source`.
+fn seen(channel: u32, p: u32, q: u32) -> f32 {
+    let windows = windows();
     let rows = reach(p, windows.y);
     let columns = reach(q, windows.x);
     var sum = 0.0;
     for (var r = rows.x; r <= rows.y; r++) {
         sum += source[(channel * windows.y + r) * windows.x + q];
     }
-    let v = sum / f32((rows.y - rows.x + 1u) * (columns.y - columns.x + 1u));
-    shrink(id.y * windows.x + q, channel, p, q, v);
+    return sum / f32((rows.y - rows.x + 1u) * (columns.y - columns.x + 1u));
 }
 
-// The Wiener gain p^2 / (p^2 + v), nudged by the head's logit, on the noisy coefficient at `at`
-// in `result`. `other` holds the pilot's coefficients.
-fn shrink(at: u32, channel: u32, p: u32, q: u32, v: f32) {
+// The Wiener gain p^2 / (p^2 + v), nudged by the head's logit and by `extra`, on the noisy
+// coefficient at `at` in `result`. `other` holds the pilot's coefficients.
+fn shrink(at: u32, channel: u32, p: u32, q: u32, v: f32, extra: f32) {
     let power = other[at] * other[at];
     let gain = clamp(power / (power + v + 1e-6), 1e-4, 1.0 - 1e-4);
     // sigmoid(logit(gain) + nudge), without the logit.
-    let nudge = nudges[channel * level.width * level.height + gain_at(p, q)];
+    let nudge = nudges[channel * level.width * level.height + gain_at(p, q)] + extra;
     result[at] *= gain / (gain + (1.0 - gain) * exp(-nudge));
 }
 
-// BGPP with noise from the model, instead of `across` and `wiener`: v is the noise variance of
-// the band's pixels (`source`, one value per pixel and channel), as the mean over the 4x4 window
-// with the nearest pixel past the edges, times the gain of this coefficient.
+// BGPP with noise from the model, instead of `across` and `wiener`.
 @compute @workgroup_size(8, 8)
 fn known(@builtin(global_invocation_id) id: vec3<u32>) {
     let windows = windows();
@@ -236,6 +245,29 @@ fn known(@builtin(global_invocation_id) id: vec3<u32>) {
     let channel = id.y / windows.y;
     let p = id.y % windows.y;
     let q = id.x;
+    shrink(id.y * windows.x + q, channel, p, q, modelled(channel, p, q), 0.0);
+}
+
+// BGPP with noise from the model and the mix, after `across`: the gain takes v from the model,
+// and its logit also gets mix * log(v seen against the pilot / v from the model), a learned
+// weight per band and coefficient. `source` is the sums along the rows, as for `wiener`.
+@compute @workgroup_size(8, 8)
+fn mixed(@builtin(global_invocation_id) id: vec3<u32>) {
+    let windows = windows();
+    if id.x >= windows.x || id.y >= windows.y * 64u { return; }
+    let channel = id.y / windows.y;
+    let p = id.y % windows.y;
+    let q = id.x;
+    let k = channel % 16u;
+    let model = modelled(channel, p, q);
+    let extra = level.mix[k / 4u][k % 4u] * log((seen(channel, p, q) + 1e-6) / (model + 1e-6));
+    shrink(id.y * windows.x + q, channel, p, q, model, extra);
+}
+
+// The noise power from the model of a coefficient: the noise variance of the band's pixels in
+// `variance`, as the mean over the 4x4 window with the nearest pixel past the edges, times the
+// gain of this coefficient.
+fn modelled(channel: u32, p: u32, q: u32) -> f32 {
     let c = channel / 16u;
     let k = channel % 16u;
     var sum = 0.0;
@@ -243,11 +275,10 @@ fn known(@builtin(global_invocation_id) id: vec3<u32>) {
         let row = u32(clamp(i32(p + a) - 3, 0, i32(level.height) - 1));
         let start = (c * level.height + row) * level.width;
         for (var b = 0u; b < 4u; b++) {
-            sum += source[start + u32(clamp(i32(q + b) - 3, 0, i32(level.width) - 1))];
+            sum += variance[start + u32(clamp(i32(q + b) - 3, 0, i32(level.width) - 1))];
         }
     }
-    let v = sum / 16.0 * level.gain[k / 4u][k % 4u];
-    shrink(id.y * windows.x + q, channel, p, q, v);
+    return sum / 16.0 * level.gain[k / 4u][k % 4u];
 }
 
 // The band back from its shrunk coefficients, the average of the 16 windows over each pixel,

@@ -12,6 +12,8 @@
 //! A "bgpp" file may also say `"noise": "model"`: then the Wiener gains take their noise power
 //! from the noise model `a`, `b` instead of from the pilot, and the file has one more tensor,
 //! `noise_gain`, levels by 16: the noise power of each band's DCT coefficients for unit noise.
+//! Such a file may also have `mix_w`, levels by 16: the weight of log(noise power seen against
+//! the pilot / noise power from the model) in the logit of each band's coefficients.
 
 use std::collections::BTreeMap;
 
@@ -28,6 +30,8 @@ pub const INPUTS: usize = 5;
 pub const PILOT: usize = 4;
 /// The tensor of a file with `"noise": "model"`.
 const NOISE_GAIN: &str = "noise_gain";
+/// The optional tensor of the mix, only with `"noise": "model"`.
+const MIX: &str = "mix_w";
 /// The largest noise window a file may ask for.
 const WIDEST: usize = 31;
 
@@ -75,6 +79,9 @@ pub struct Weights {
     /// For a file with `"noise": "model"`: for each band, the noise power of each of its 16
     /// DCT coefficients when the noise is 1 everywhere.
     pub noise_gain: Option<Vec<[f32; 16]>>,
+    /// For a file with `mix_w`: for each band, the weight of the log ratio of the noise powers
+    /// in the logit of each of its 16 coefficients.
+    pub mix: Option<Vec<[f32; 16]>>,
     /// Every tensor, one after the other.
     pub values: Vec<f32>,
     offsets: BTreeMap<String, usize>,
@@ -135,6 +142,9 @@ impl Weights {
         let mut expected = expected_tensors(model, header.levels, widths);
         if known {
             expected.push((NOISE_GAIN.into(), vec![header.levels, 16]));
+            if header.tensors.contains_key(MIX) {
+                expected.push((MIX.into(), vec![header.levels, 16]));
+            }
         }
         let mut offsets = BTreeMap::new();
         let mut used = 0;
@@ -172,17 +182,21 @@ impl Weights {
         if values.iter().any(|value| !value.is_finite()) {
             return Err(bad("some weights are not numbers"));
         }
-        let noise_gain = offsets.get(NOISE_GAIN).map(|&start| {
-            let gains = &values[start..start + 16 * header.levels];
-            let rows = gains.as_chunks::<16>().0;
-            rows.to_vec()
-        });
+        let rows = |name: &str| {
+            offsets.get(name).map(|&start| {
+                let rows = &values[start..start + 16 * header.levels];
+                rows.as_chunks::<16>().0.to_vec()
+            })
+        };
+        let noise_gain = rows(NOISE_GAIN);
+        let mix = rows(MIX);
         Ok(Self {
             model,
             levels: header.levels,
             widths: header.widths,
             slope: header.slope,
             noise_gain,
+            mix,
             values,
             offsets,
         })
@@ -471,6 +485,42 @@ mod tests {
         let known = Weights::parse(include_bytes!("../tests/data/known.weights")).unwrap();
         assert_eq!(known.model, Model::Bgpp { win: 9 });
         assert_eq!(known.noise_gain.unwrap().len(), known.levels);
+    }
+
+    #[test]
+    fn the_mix_goes_with_the_noise_from_the_model() {
+        let mix = Weights::parse(include_bytes!("../tests/data/mix.weights")).unwrap();
+        let rows = mix.mix.unwrap();
+        assert_eq!(rows.len(), mix.levels);
+        assert!(rows.iter().flatten().any(|&w| w != 0.0));
+        assert!(
+            Weights::parse(include_bytes!("../tests/data/known.weights"))
+                .unwrap()
+                .mix
+                .is_none()
+        );
+        let with_mix = |noise: Option<&str>, shape: &[usize]| {
+            let count: usize = shape.iter().product();
+            let extra = vec![0.25; 48 + count];
+            bgpp_with(
+                |header, end| {
+                    if let Some(noise) = noise {
+                        header["noise"] = noise.into();
+                        header["tensors"]["noise_gain"] =
+                            serde_json::json!({"offset": end, "shape": [3, 16]});
+                    }
+                    header["tensors"]["mix_w"] =
+                        serde_json::json!({"offset": end + 48, "shape": shape});
+                },
+                &extra,
+            )
+        };
+        let good = Weights::parse(&with_mix(Some("model"), &[3, 16])).unwrap();
+        assert_eq!(good.mix.unwrap()[2][15], 0.25);
+        let shape = with_mix(Some("model"), &[2, 16]);
+        assert!(error(&shape).contains("mix_w has shape [2, 16]"));
+        let without = with_mix(None, &[3, 16]);
+        assert!(error(&without).contains("is not part"));
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub struct Noise {
 /// The network, on the card.
 pub struct Denoiser {
     layers: [Kernel; 4],
-    pyramid: [Kernel; 8],
+    pyramid: [Kernel; 9],
     tile: [Kernel; 5],
     weights: Weights,
     values: Buffer,
@@ -47,6 +47,8 @@ struct LevelSettings {
     pad: u32,
     /// For noise from the model, as `Weights::noise_gain` for this band.
     gain: [f32; 16],
+    /// For the mix, as `Weights::mix` for this band.
+    mix: [f32; 16],
 }
 
 /// Mirrors `Tile` in tile.wgsl.
@@ -84,6 +86,7 @@ enum Step {
     Across,
     Wiener,
     Known,
+    Mixed,
 }
 
 const LEAKY: u32 = 1;
@@ -134,6 +137,18 @@ enum Power {
     Pilot { sums: Buffer },
     /// From the noise model: the variance of the colour image at each level.
     Model { variance: Vec<Buffer> },
+    /// From the noise model, with the logit nudged by how much more noise the pilot sees.
+    Mixed { sums: Buffer, variance: Vec<Buffer> },
+}
+
+impl Power {
+    /// The variance of the colour image at each level, when the model gives the noise.
+    fn variance(&self) -> Option<&[Buffer]> {
+        match self {
+            Power::Pilot { .. } => None,
+            Power::Model { variance } | Power::Mixed { variance, .. } => Some(variance),
+        }
+    }
 }
 
 /// A photo in packed Bayer: four channels R, G1, G2, B one after the other, `width` by
@@ -159,6 +174,7 @@ impl Denoiser {
             "across",
             "wiener",
             "known",
+            "mixed",
         ];
         Ok(Self {
             layers: gpu.kernels(include_str!("layers.wgsl"), layers)?,
@@ -491,13 +507,19 @@ impl Denoiser {
                 win: win as u32,
                 colour: (0..=levels).map(|k| make("pilot", PILOT, k)).collect(),
                 coefficients: gpu.numbers("pilot windows", GAINS * windows),
-                power: match self.weights.noise_gain {
-                    None => Power::Pilot {
-                        sums: gpu.numbers("noise sums", GAINS * windows),
-                    },
-                    Some(_) => Power::Model {
-                        variance: (0..levels).map(|k| make("variance", 4, k)).collect(),
-                    },
+                power: {
+                    let sums = || gpu.numbers("noise sums", GAINS * windows);
+                    let variance = || (0..levels).map(|k| make("variance", 4, k)).collect();
+                    match (&self.weights.noise_gain, &self.weights.mix) {
+                        (None, _) => Power::Pilot { sums: sums() },
+                        (Some(_), None) => Power::Model {
+                            variance: variance(),
+                        },
+                        (Some(_), Some(_)) => Power::Mixed {
+                            sums: sums(),
+                            variance: variance(),
+                        },
+                    }
                 },
             }),
         };
@@ -508,6 +530,10 @@ impl Denoiser {
                 Some(gains) if k < gains.len() => gains[k],
                 _ => [0.0; 16],
             };
+            let mix = match &self.weights.mix {
+                Some(mix) if k < mix.len() => mix[k],
+                _ => [0.0; 16],
+            };
             gpu.uniform(
                 "level",
                 &LevelSettings {
@@ -516,6 +542,7 @@ impl Denoiser {
                     win,
                     pad: 0,
                     gain,
+                    mix,
                 },
             )
         };
@@ -553,7 +580,7 @@ impl Denoiser {
                 width,
                 height,
             });
-            if let Power::Model { variance } = &wiener.power {
+            if let Some(variance) = wiener.power.variance() {
                 self.variance(gpu, (width, height), tile, &colour[0], variance, passes);
             }
         }
@@ -623,12 +650,24 @@ impl Denoiser {
                         }
                         Power::Model { variance } => {
                             let shrink = vec![
-                                (1, &variance[k]),
                                 (2, pilot),
                                 (3, &coefficients),
                                 (5, &gains),
+                                (6, &variance[k]),
                             ];
                             passes.push(step(Step::Known, k, shrink, all));
+                        }
+                        Power::Mixed { sums, variance } => {
+                            let across = vec![(1, &coefficients), (2, pilot), (3, sums)];
+                            passes.push(step(Step::Across, k, across, all));
+                            let shrink = vec![
+                                (1, sums),
+                                (2, pilot),
+                                (3, &coefficients),
+                                (5, &gains),
+                                (6, &variance[k]),
+                            ];
+                            passes.push(step(Step::Mixed, k, shrink, all));
                         }
                     }
                 }

@@ -65,6 +65,13 @@ noise. That tensor (levels by 16) is then in the file too. Without the key, noth
 lab's `bgpp6_known` exports such a file; `known_noise_matches_pytorch` checks it (largest
 difference 0.065 DN at a corner, 0.003 DN 16 pixels in, mean 0.0006 DN).
 
+Such a file may also hold `mix_w` (levels by 16, the lab's `mix=True`). Then `v` still comes from
+the model, and each gain's logit also gets `mix_w[k][j] * log((v_seen + 1e-6) / (v_model + 1e-6))`,
+where `v_seen` is the noise power seen against the pilot as without the key. Without `mix_w`
+nothing changes. `mix_matches_pytorch` checks it on the known test net with seeded `mix_w` in
+-0.5..0.5 (not trained; the term moves its output by 39 DN on average): largest difference
+0.14 DN, mean 0.004 DN.
+
 On the card the coefficients of one band at a time go to a buffer for the photo and one for the
 pilot, and `v` is a sum along the rows and then down the columns, so no more than three such
 buffers are ever held.
