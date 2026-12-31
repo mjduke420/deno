@@ -65,7 +65,7 @@ let clean = denoiser.denoise_packed(&gpu, &packed, width, height, noise, balance
 ## Weights
 
 `weights/denoise.weights` is built into the crate. It is the BGPP network the lab calls
-`bgpp_ship_s1` (session 1). To use a newly trained network, export it with the lab's
+`bgpp_init_v1` (session 1, job 0055). To use a newly trained network, export it with the lab's
 `export_weights.py NAME OUT_DIR shipped`, copy `shipped.weights` over `weights/denoise.weights` and
 `shipped_reference.bin` over `tests/data/shipped_reference.bin` (the test that checks the shipped
 network against PyTorch). `tests/data/bgp.weights` is the first BGP network, kept only to test the
