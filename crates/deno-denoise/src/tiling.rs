@@ -48,10 +48,15 @@ impl Tiling {
         if levels <= 4 {
             return Self::default();
         }
+        let halo = 32 * (levels - 3);
+        // The mirror round the photo as wide as the halo: with a border of 32, the edges of a
+        // 6 level network's result moved by up to 25 DN with the border and with where the last
+        // tile ended (lab critic 3); with 96, about 4 to 6 DN.
         Self {
             tile: 768,
-            halo: 32 * (levels - 3),
-            ..Self::default()
+            halo,
+            overlap: 16,
+            border: halo,
         }
     }
 
@@ -128,7 +133,10 @@ mod tests {
     fn more_levels_get_a_wider_halo() {
         assert_eq!(Tiling::for_levels(4), Tiling::default());
         let six = Tiling::for_levels(6);
-        assert_eq!((six.tile, six.halo, six.overlap), (768, 96, 16));
+        assert_eq!(
+            (six.tile, six.halo, six.overlap, six.border),
+            (768, 96, 16, 96)
+        );
         // Still room to step on the grid of whole levels, even for the most levels a file may have.
         assert!(Tiling::for_levels(8).step(1 << 8) > 0);
     }

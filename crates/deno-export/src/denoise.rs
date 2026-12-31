@@ -15,7 +15,7 @@ use crate::cache::{self, Made};
 /// How the denoiser cuts a photo into tiles. Bump it when the tiling changes, so that results
 /// made the old way are made again.
 const TILING: &[u8] =
-    b"tiling 3: halo and tiles grow with the levels, tiles on the grid of whole levels";
+    b"tiling 4: halo, border and tiles grow with the levels, tiles on the grid of whole levels";
 
 /// Names the weights and the tiling in the cache files, so that new weights make new results.
 static WEIGHTS: LazyLock<[u8; 32]> = LazyLock::new(|| {

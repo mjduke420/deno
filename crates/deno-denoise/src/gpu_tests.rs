@@ -143,6 +143,27 @@ fn the_shipped_network_matches_pytorch() {
     // the mean is under 0.001 DN). Photos are mirrored out 32 pixels first, so their corners
     // are never the network's.
     assert!(difference < 0.2, "{difference}");
+    // Away from the corners it must still match closely (0.0034 DN 16 pixels in).
+    let reference = reference(bytes);
+    let photo = Packed {
+        values: &reference.input,
+        width: reference.width,
+        height: reference.height,
+    };
+    let output = CARD
+        .1
+        .denoise_with(&CARD.0, photo, reference.noise, reference.balance, WHOLE)
+        .unwrap();
+    let (w, h) = (reference.width, reference.height);
+    let inside = (0..output.len())
+        .filter(|n| {
+            let (x, y) = (n % w, n / w % h);
+            (8..w - 8).contains(&x) && (8..h - 8).contains(&y)
+        })
+        .map(|n| (output[n] - reference.output[n]).abs())
+        .fold(0.0, f32::max);
+    println!("8 pixels in: {inside} DN");
+    assert!(inside < 0.02, "{inside}");
 }
 
 #[test]
@@ -307,7 +328,7 @@ fn small() -> Tiling {
 #[test]
 fn tiles_leave_no_seams() {
     let whole = Tiling {
-        border: 32,
+        border: small().border,
         ..WHOLE
     };
     let (largest, mean, change) = tilings_differ(small(), whole);

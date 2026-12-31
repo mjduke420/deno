@@ -26,7 +26,7 @@ black level taken away and nothing clipped, so values below 0 stay below 0.
 The coarsest level of the pyramid is never touched, so large areas cannot change colour, and a
 gain can only take away, never add.
 
-A photo is done in tiles, after mirroring 32 pixels all round the photo. The tiles depend on
+A photo is done in tiles, after mirroring it out all round by as many pixels as the halo. The tiles depend on
 how many levels the network has (`Tiling::for_levels`): up to 4 levels, 512 x 512 packed pixels
 with a halo of 32; above that, 768 x 768 with a halo that grows 32 pixels a level (96 for the
 shipped network's 6), as each level more doubles how far the coarse bands reach. Next to a cut the network does not see what lies beyond it, so the outer pixels of a
@@ -36,8 +36,10 @@ image that many times, so the same pixels at another offset come out a little di
 column ends at the photo's edge and may be shorter. Tiled, the result is within a few DN of one
 tile for the whole photo (on real photos at ISO 51200 and 102400, at most 1.4 and 6.4 DN against
 a near exact tiling; before the halo and the grid, 35 and 82 DN; the 6 level network with its
-tiles: 2.3 DN at ISO 102400, mean 0.05). The lab's `denoise_full` in `infer.py` cuts the same
-tiles; against it, deno is within 4.1 DN (mean 0.27) inside a whole photo at ISO 102400.
+tiles: 2.3 DN at ISO 102400, mean 0.05). The mirror was 32 pixels for every network at first;
+with 6 levels that moved the outer 64 pixels of a photo by up to 25 DN (lab critic 3), and as
+wide as the halo by at most 6.7 DN. The lab's `denoise_full` in `infer.py` cuts the same tiles;
+against it, deno is within 4.1 DN (mean 0.27) on a whole photo at ISO 102400, edges included.
 
 ## BGPP
 
@@ -117,11 +119,10 @@ cargo test --release -p deno-denoise -- --ignored --nocapture
   `export_tiled_reference.py` with that weights file.
 - `the_shipped_network_matches_pytorch`: the shipped weights, whole, within 0.2 DN (0.11 DN at
   one corner of the 192 x 128 image, where the 6 level network's coarsest band is 3 x 2 pixels;
-  mean under 0.001 DN).
+  mean under 0.001 DN), and within 0.02 DN 8 pixels in (0.0044).
 - `tiles_leave_no_seams` and `two_tile_grids_agree`: on a noisy made up image, small tiles with
   the shipped network's own halo (352 for 6 levels) against one tile, and against tiles one step
-  of whole levels bigger, agree within 8 DN (about 5.5 and 2 DN, at the photo's edge; the noise
-  is about 250 DN).
+  of whole levels bigger, agree within 8 DN (about 0.8 and 0.7 DN; the noise is about 250 DN).
 - Gains of one change nothing, an untrained BGPP changes next to nothing, and broken weights files
   and bad input are errors.
 
