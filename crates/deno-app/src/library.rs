@@ -1,19 +1,20 @@
 //! The library: folders and filters beside a grid of photos, for looking through and rating.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use deno_core::catalog::{Catalog, ColorLabel, Flag, MAX_RATING, Photo, PhotoFilter};
+use deno_core::delete::{self, How, Kept, delete};
 use deno_core::scan::{Outcome, scan};
 use deno_core::thumbnails;
 use eframe::egui::{
-    self, CentralPanel, CollapsingHeader, Color32, ComboBox, Context, Key, Modal, Modifiers, Panel,
-    Pos2, ProgressBar, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, vec2,
+    self, CentralPanel, CollapsingHeader, Color32, ComboBox, Context, Key, Modifiers, Panel, Pos2,
+    ProgressBar, Rect, Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, vec2,
 };
 
 use crate::folders::{Node, tree};
@@ -21,14 +22,16 @@ use crate::grid::{Cells, Emphasis, THUMB, paint};
 use crate::marks::{self, Mark};
 use crate::selection::{Click, Selection};
 use crate::thumbs::Thumbs;
-use crate::{reading, theme};
+use crate::{ask, reading, theme};
 
 const SIDE: f32 = 270.0;
 const STRIP: f32 = 104.0;
 
 pub struct Library {
     catalog: Arc<Catalog>,
-    thumbs_folder: PathBuf,
+    /// deno's own folder.
+    folder: PathBuf,
+    trash: Trash,
     pub thumbs: Thumbs,
     tree: Vec<Node>,
     /// The folder chosen in the tree, or None for all.
@@ -46,15 +49,50 @@ pub struct Library {
     boxing: Option<(Pos2, Option<Selection>)>,
     scanning: Option<Scanning>,
     picking: Option<Receiver<Option<PathBuf>>>,
-    removing: Option<Node>,
+    deleting: Option<Deleting>,
+    /// The first one is on screen.
+    questions: VecDeque<Question>,
+    /// Photos that were just deleted.
+    gone: Option<Gone>,
     /// The last thing that happened, for the line at the bottom.
     pub message: Option<String>,
     /// Set by `--timings`.
     pub scroll: Option<f32>,
 }
 
+type Trash = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
+enum Question {
+    RemoveFolder(Node),
+    Delete(Vec<Photo>),
+    /// Not a question: photos that could not be deleted.
+    Kept(Vec<Kept>),
+    /// This many photos in the folder were removed from deno before.
+    BringBack(PathBuf, usize),
+}
+
+pub struct Gone {
+    pub ids: Vec<i64>,
+    /// The photo that took their place.
+    pub next: Option<i64>,
+}
+
+struct Deleting {
+    photos: usize,
+    how: How,
+    /// What to show afterwards.
+    next: Option<i64>,
+    done: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    outcome: Receiver<delete::Outcome>,
+    thread: Option<JoinHandle<()>>,
+}
+
 struct Scanning {
     name: String,
+    folder: PathBuf,
+    /// Added by the user just now, and not looked through again.
+    by_hand: bool,
     done: Arc<AtomicUsize>,
     of: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -62,11 +100,12 @@ struct Scanning {
 }
 
 impl Library {
-    pub fn new(catalog: Arc<Catalog>, thumbs_folder: PathBuf, window: &Context) -> Self {
+    pub fn new(catalog: Arc<Catalog>, folder: PathBuf, window: &Context) -> Self {
         let mut library = Self {
             catalog,
-            thumbs: Thumbs::new(thumbs_folder.clone(), window),
-            thumbs_folder,
+            thumbs: Thumbs::new(folder.join("thumbs"), window),
+            folder,
+            trash: Arc::new(delete::to_trash),
             tree: Vec::new(),
             place: None,
             min_rating: 0,
@@ -80,7 +119,9 @@ impl Library {
             boxing: None,
             scanning: None,
             picking: None,
-            removing: None,
+            deleting: None,
+            questions: VecDeque::new(),
+            gone: None,
             message: None,
             scroll: None,
         };
@@ -190,7 +231,7 @@ impl Library {
     // ---------- folders ----------
 
     pub fn ask_for_folder(&mut self, window: &Context) {
-        if self.picking.is_some() || self.scanning.is_some() {
+        if self.picking.is_some() || self.is_busy() {
             return;
         }
         let (sender, receiver) = channel();
@@ -203,9 +244,8 @@ impl Library {
         self.picking = Some(receiver);
     }
 
-    pub fn add_folder(&mut self, folder: PathBuf, window: &Context) {
-        if self.scanning.is_some() {
-            self.message = Some("Wait for the scan to finish first".into());
+    pub fn add_folder(&mut self, folder: PathBuf, by_hand: bool, window: &Context) {
+        if self.must_wait() {
             return;
         }
         let (sender, outcome) = channel();
@@ -215,6 +255,8 @@ impl Library {
                 .unwrap_or(folder.as_os_str())
                 .to_string_lossy()
                 .into_owned(),
+            folder: folder.clone(),
+            by_hand,
             done: Arc::default(),
             of: Arc::default(),
             stop: Arc::default(),
@@ -244,26 +286,225 @@ impl Library {
         if let Some(Ok(answer)) = self.picking.as_ref().map(Receiver::try_recv) {
             self.picking = None;
             if let Some(folder) = answer {
-                self.add_folder(folder, window);
+                self.add_folder(folder, true, window);
             }
         }
-        if let Some(Ok(outcome)) = self.scanning.as_ref().map(|scan| scan.outcome.try_recv()) {
-            let name = self
-                .scanning
-                .take()
-                .map(|scan| scan.name)
-                .unwrap_or_default();
+        if let Some(Ok(outcome)) = self.scanning.as_ref().map(|scan| scan.outcome.try_recv())
+            && let Some(scan) = self.scanning.take()
+        {
             self.message = Some(match outcome {
-                Ok(outcome) => format!("{name}: {}", describe(&outcome)),
+                Ok(outcome) => {
+                    if scan.by_hand && outcome.left_out > 0 && !outcome.cancelled {
+                        let question = Question::BringBack(scan.folder, outcome.left_out);
+                        self.questions.push_back(question);
+                    }
+                    format!("{}: {}", scan.name, describe(&outcome))
+                }
                 Err(error) => error,
             });
             self.thumbs.retry();
             self.reload_folders();
             self.reload();
         }
+        if let Some(Ok(outcome)) = self.deleting.as_ref().map(|work| work.outcome.try_recv())
+            && let Some(work) = self.deleting.take()
+        {
+            self.deleted(outcome, &work);
+        }
+    }
+
+    // ---------- deleting ----------
+
+    /// Ask what to do with these photos. Nothing is deleted without an answer.
+    pub fn ask_to_delete(&mut self, ids: &[i64]) {
+        if ids.is_empty() || self.must_wait() {
+            return;
+        }
+        let photos: Result<Vec<_>, _> = ids.iter().map(|id| self.catalog.photo(*id)).collect();
+        match photos {
+            Ok(photos) => {
+                let photos: Vec<Photo> = photos.into_iter().flatten().collect();
+                if !photos.is_empty() {
+                    self.questions.push_back(Question::Delete(photos));
+                }
+            }
+            Err(error) => self.message = Some(error.to_string()),
+        }
+    }
+
+    fn delete(&mut self, photos: Vec<Photo>, how: How, window: &Context) {
+        if self.must_wait() {
+            return;
+        }
+        let ids: std::collections::HashSet<i64> = photos.iter().map(|photo| photo.id).collect();
+        let first = self.shown.iter().position(|id| ids.contains(id));
+        let next = first.and_then(|first| {
+            let (before, after) = self.shown.split_at(first);
+            let stays = |id: &&i64| !ids.contains(id);
+            after.iter().find(stays).or(before.last()).copied()
+        });
+        let (sender, outcome) = channel();
+        let (done, stop) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
+        let mut work = Deleting {
+            photos: photos.len(),
+            how,
+            next,
+            done: done.clone(),
+            stop: stop.clone(),
+            outcome,
+            thread: None,
+        };
+        let (catalog, folder) = (self.catalog.clone(), self.folder.clone());
+        let (trash, window) = (self.trash.clone(), window.clone());
+        work.thread = Some(thread::spawn(move || {
+            let trash = |path: &Path| trash(path);
+            let outcome = delete(&catalog, &folder, &photos, how, trash, |now| {
+                done.store(now, Ordering::Relaxed);
+                window.request_repaint();
+                if stop.load(Ordering::Relaxed) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            let _ = sender.send(outcome);
+            window.request_repaint();
+        }));
+        self.deleting = Some(work);
+    }
+
+    fn deleted(&mut self, outcome: delete::Outcome, work: &Deleting) {
+        let count = outcome.deleted.len();
+        let photos = if count == 1 { "photo" } else { "photos" };
+        let what = match work.how {
+            How::Trash => "moved to the Trash",
+            How::CatalogOnly => "removed from deno. The files are untouched",
+        };
+        let stopped = if outcome.cancelled {
+            ", stopped early"
+        } else {
+            ""
+        };
+        self.message = Some(format!("{count} {photos} {what}{stopped}"));
+        if !outcome.kept.is_empty() {
+            self.questions.push_back(Question::Kept(outcome.kept));
+        }
+        self.reload_folders();
+        self.reload();
+        let next = work.next.filter(|next| self.shown.contains(next));
+        if count > 0 {
+            // The arrow keys go on from here.
+            if let Some(next) = next
+                && self.selection.len() == 0
+            {
+                self.show_photo(next);
+            }
+            self.gone = Some(Gone {
+                ids: outcome.deleted,
+                next,
+            });
+        }
+    }
+
+    /// What was deleted since this was last asked.
+    pub fn take_gone(&mut self) -> Option<Gone> {
+        self.gone.take()
+    }
+
+    fn must_wait(&mut self) -> bool {
+        if self.is_busy() {
+            self.message = Some("Wait for the scan or delete to finish first".into());
+        }
+        self.is_busy()
+    }
+
+    /// Whether something waits for an answer. Until then, no key means anything else.
+    pub fn is_asking(&self) -> bool {
+        !self.questions.is_empty()
+    }
+
+    /// The question on screen, over whichever page is open.
+    pub fn ask(&mut self, window: &Context) {
+        let Some(question) = self.questions.front() else {
+            return;
+        };
+        let answer = match question {
+            Question::RemoveFolder(folder) => ask::ask(
+                window,
+                &format!("Remove {} from deno?", folder.name),
+                |ui| {
+                    ui.label("Its stars, flags, labels and edits are forgotten. The photos themselves stay where they are.");
+                },
+                &["Cancel", "Remove"],
+            ),
+            Question::Delete(photos) => {
+                let (heading, them) = match &photos[..] {
+                    [photo] => (format!("Delete {}?", photo.filename), "the RAW file"),
+                    photos => (format!("Delete {} photos?", photos.len()), "the RAW files"),
+                };
+                let text = format!(
+                    "Move to Trash takes {them} out of the folder. You can restore from the Trash in Files.\n\nRemove from deno only leaves {them} in place.\n\nEither way the stars, flags, labels and edits are forgotten. A JPEG or .xmp beside a photo stays."
+                );
+                ask::ask(
+                    window,
+                    &heading,
+                    |ui| {
+                        ui.label(text);
+                    },
+                    &["Cancel", "Remove from deno only", "Move to Trash"],
+                )
+            }
+            Question::Kept(kept) => ask::ask(
+                window,
+                &match kept.len() {
+                    1 => "1 photo was not deleted".to_owned(),
+                    count => format!("{count} photos were not deleted"),
+                },
+                |ui| {
+                    ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        for photo in kept {
+                            ui.label(format!("{}: {}", photo.filename, photo.reason));
+                        }
+                    });
+                },
+                &["OK"],
+            ),
+            Question::BringBack(_, count) => ask::ask(
+                window,
+                "Bring back removed photos?",
+                |ui| {
+                    let them = if *count == 1 { "photo" } else { "photos" };
+                    ui.label(format!(
+                        "You removed {count} {them} in this folder from deno earlier. They were left out."
+                    ));
+                },
+                &["Leave them out", "Bring back"],
+            ),
+        };
+        let Some(answer) = answer else {
+            return;
+        };
+        match (self.questions.pop_front(), answer) {
+            (Some(Question::RemoveFolder(folder)), 1) => self.remove_folder(&folder),
+            (Some(Question::Delete(photos)), 1) => self.delete(photos, How::CatalogOnly, window),
+            (Some(Question::Delete(photos)), 2) => self.delete(photos, How::Trash, window),
+            (Some(Question::BringBack(folder, _)), 1) => {
+                if self.must_wait() {
+                    return;
+                }
+                match self.catalog.bring_back(&folder) {
+                    Ok(_) => self.add_folder(folder, false, window),
+                    Err(error) => self.message = Some(error.to_string()),
+                }
+            }
+            _ => {}
+        }
     }
 
     fn remove_folder(&mut self, folder: &Node) {
+        if self.must_wait() {
+            return;
+        }
         let everything = PhotoFilter {
             folder_id: Some(folder.folder_id),
             ..Default::default()
@@ -276,7 +517,7 @@ impl Library {
         match removed {
             Ok(photos) => {
                 for photo in &photos {
-                    thumbnails::discard(&self.thumbs_folder, Path::new(&photo.path));
+                    thumbnails::discard(&self.folder.join("thumbs"), Path::new(&photo.path));
                 }
                 self.message = Some(format!(
                     "{} is no longer in deno. Its files are untouched.",
@@ -294,7 +535,7 @@ impl Library {
     /// Returns the photo to open in Develop.
     pub fn show(&mut self, ui: &mut Ui) -> Option<i64> {
         // Asked first: the key that closes a menu or the question must not do anything else.
-        let has_keys = self.removing.is_none() && !egui::Popup::is_any_open(ui.ctx());
+        let has_keys = !self.is_asking() && !egui::Popup::is_any_open(ui.ctx());
         let side = egui::Frame::new().fill(theme::PANEL).inner_margin(10.0);
         Panel::left("folders")
             .exact_size(SIDE)
@@ -315,7 +556,6 @@ impl Library {
             .frame(canvas)
             .show(ui, |ui| self.grid(ui))
             .inner;
-        self.confirm_removal(ui.ctx());
         if has_keys {
             open = self.keys(ui.ctx()).or(open);
         }
@@ -332,7 +572,7 @@ impl Library {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Folders").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let free = self.scanning.is_none() && self.picking.is_none();
+                let free = !self.is_busy() && self.picking.is_none();
                 let button = egui::Button::new("Add Folder...");
                 if ui
                     .add_enabled(free, button)
@@ -364,8 +604,10 @@ impl Library {
                 self.reload();
                 self.scroll_to = self.shown.first().copied();
             }
-            Some(Chosen::Scan(node)) => self.add_folder(node.path.into(), &window),
-            Some(Chosen::Remove(node)) => self.removing = Some(node),
+            Some(Chosen::Scan(node)) => self.add_folder(node.path.into(), false, &window),
+            Some(Chosen::Remove(node)) => {
+                self.questions.push_back(Question::RemoveFolder(node));
+            }
             None => {}
         }
     }
@@ -404,32 +646,32 @@ impl Library {
         }
         ui.add_space(6.0);
         if let Some(scan) = &self.scanning {
-            let (done, of) = (
-                scan.done.load(Ordering::Relaxed),
-                scan.of.load(Ordering::Relaxed),
+            let of = scan.of.load(Ordering::Relaxed);
+            progress(
+                ui,
+                &format!("Scanning {}", scan.name),
+                &scan.done,
+                of,
+                &scan.stop,
             );
-            ui.label(format!("Scanning {}: {done} of {of}", scan.name));
-            ui.horizontal(|ui| {
-                let share = done as f32 / of.max(1) as f32;
-                ui.add(
-                    ProgressBar::new(share)
-                        .desired_width(170.0)
-                        .desired_height(8.0),
-                );
-                if ui.button("Stop").clicked() {
-                    scan.stop.store(true, Ordering::Relaxed);
-                }
-            });
+        }
+        if let Some(work) = &self.deleting {
+            progress(ui, "Deleting", &work.done, work.photos, &work.stop);
         }
     }
 
     fn bar(&mut self, ui: &mut Ui) {
-        let mut chosen = None;
+        let (mut chosen, mut delete) = (None, false);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{} selected", self.selection.len())).strong());
             ui.separator();
             chosen = marks::bar(ui);
+            ui.separator();
+            delete = ui.button("Delete...").on_hover_text("Key Del").clicked();
         });
+        if delete {
+            self.ask_to_delete(&self.selection.in_order(&self.shown));
+        }
         if let Some(mark) = chosen {
             self.mark_selected(mark);
         }
@@ -600,7 +842,7 @@ impl Library {
         open
     }
 
-    /// The marks for these photos, in a right-click menu.
+    /// The marks for these photos, and Delete, in a right-click menu.
     pub fn menu(&mut self, ui: &mut Ui, ids: &[i64]) {
         let photos: HashMap<i64, &Photo> =
             self.photos.iter().map(|photo| (photo.id, photo)).collect();
@@ -610,6 +852,10 @@ impl Library {
             .collect();
         if let Some(mark) = marks::menu(ui, &photos) {
             self.mark(ids, mark);
+        }
+        ui.separator();
+        if ui.button("Delete...").clicked() {
+            self.ask_to_delete(ids);
         }
     }
 
@@ -627,6 +873,9 @@ impl Library {
                 input.key_pressed(Key::Enter),
             )
         });
+        if context.input(|input| input.key_pressed(Key::Delete)) {
+            self.ask_to_delete(&self.selection.in_order(&self.shown));
+        }
         if all {
             self.selection.all(&self.shown);
         }
@@ -654,35 +903,6 @@ impl Library {
         let to = self.selection.step(&self.shown, by, extend);
         self.scroll_to = to;
         to
-    }
-
-    fn confirm_removal(&mut self, context: &Context) {
-        let Some(folder) = self.removing.clone() else {
-            return;
-        };
-        let modal = Modal::new(egui::Id::unique("remove folder")).show(context, |ui| {
-            ui.set_width(380.0);
-            ui.heading(format!("Remove {} from deno?", folder.name));
-            ui.add_space(6.0);
-            ui.label("Its stars, flags, labels and edits are forgotten. The photos themselves stay where they are.");
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel");
-                if ui.memory(|memory| memory.focused().is_none()) {
-                    cancel.request_focus();
-                }
-                if cancel.clicked() {
-                    self.removing = None;
-                }
-                if ui.button("Remove").clicked() {
-                    self.removing = None;
-                    self.remove_folder(&folder);
-                }
-            });
-        });
-        if modal.should_close() {
-            self.removing = None;
-        }
     }
 
     // ---------- the strip under a photo ----------
@@ -741,11 +961,16 @@ impl Library {
 
     /// Left and right in Develop, and the rating keys for the open photo.
     pub fn strip_keys(&mut self, context: &Context, open: Option<i64>) -> Option<i64> {
-        if context.text_edit_focused() || egui::Popup::is_any_open(context) {
+        if context.text_edit_focused() || egui::Popup::is_any_open(context) || self.is_asking() {
             return None;
         }
         if let (Some(mark), Some(id)) = (Mark::pressed(context), open) {
             self.mark(&[id], mark);
+        }
+        if let Some(id) = open
+            && context.input(|input| input.key_pressed(Key::Delete))
+        {
+            self.ask_to_delete(&[id]);
         }
         // A slider that was just used has the arrow keys.
         if context.memory(|memory| memory.focused().is_some()) {
@@ -761,7 +986,7 @@ impl Library {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.scanning.is_some()
+        self.scanning.is_some() || self.deleting.is_some()
     }
 
     /// How far down the grid goes, for `--timings`.
@@ -775,7 +1000,30 @@ impl Drop for Library {
         if let Some(scan) = &self.scanning {
             scan.stop.store(true, Ordering::Relaxed);
         }
+        if let Some(mut work) = self.deleting.take() {
+            work.stop.store(true, Ordering::Relaxed);
+            // The photo it is at is finished, so that none is in the Trash and in the library.
+            if let Some(thread) = work.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
+}
+
+fn progress(ui: &mut Ui, what: &str, done: &AtomicUsize, of: usize, stop: &AtomicBool) {
+    let done = done.load(Ordering::Relaxed);
+    ui.label(format!("{what}: {done} of {of}"));
+    ui.horizontal(|ui| {
+        let share = done as f32 / of.max(1) as f32;
+        ui.add(
+            ProgressBar::new(share)
+                .desired_width(170.0)
+                .desired_height(8.0),
+        );
+        if ui.button("Stop").clicked() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 enum Chosen {
@@ -842,6 +1090,7 @@ fn describe(outcome: &Outcome) -> String {
         (outcome.added, "new"),
         (outcome.updated, "changed"),
         (outcome.missing, "missing"),
+        (outcome.left_out, "removed earlier and left out"),
         (outcome.failed, "could not be read"),
     ];
     let parts: Vec<String> = parts

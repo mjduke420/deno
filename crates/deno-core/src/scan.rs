@@ -17,6 +17,8 @@ pub struct Outcome {
     pub failed: usize,
     /// In the catalog, but the file is gone.
     pub missing: usize,
+    /// Removed from deno earlier, so not added again.
+    pub left_out: usize,
     pub cancelled: bool,
 }
 
@@ -53,7 +55,7 @@ pub fn find_photos(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 /// Catalog every photo under a folder. Doing it again is safe and quick: only files that are new
 /// or have changed are read, and ratings and edits are never touched. `read` gets what the camera
-/// noted, and `progress` hears how many of how many are done and can stop it.
+/// noted. Photos that were removed from deno stay out. `progress` hears how many of how many are done and can stop it.
 pub fn scan(
     catalog: &Catalog,
     folder: &Path,
@@ -74,6 +76,7 @@ pub fn scan(
         .iter()
         .map(|photo| (photo.path.as_str(), photo))
         .collect();
+    let removed = catalog.removed_photos()?;
     let mut outcome = Outcome::default();
     let mut seen = HashSet::new();
     for (index, path) in files.iter().enumerate() {
@@ -105,6 +108,16 @@ pub fn scan(
             outcome.unchanged += 1;
             continue;
         }
+        // Another photo may have come to have the same name, or one may be back from the Trash.
+        let removed = real.to_str().and_then(|path| removed.get(path));
+        if known.is_none()
+            && removed.is_some_and(|removed| {
+                !removed.in_trash && removed.file_size.is_none_or(|known| known == size)
+            })
+        {
+            outcome.left_out += 1;
+            continue;
+        }
         let Ok(info) = read(&real) else {
             outcome.failed += 1;
             continue;
@@ -116,7 +129,12 @@ pub fn scan(
         };
         match catalog.upsert_photo(folder_id, &real, &info) {
             Ok(_) if known.is_some() => outcome.updated += 1,
-            Ok(_) => outcome.added += 1,
+            Ok(_) => {
+                outcome.added += 1;
+                if let (Some(_), Some(path)) = (removed, real.to_str()) {
+                    catalog.forget_removed(path)?;
+                }
+            }
             Err(Error::PathNotText(_)) => outcome.failed += 1,
             Err(error) => return Err(error),
         }

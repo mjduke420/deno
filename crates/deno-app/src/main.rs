@@ -3,6 +3,7 @@
 //!     deno-app [photo.CR3] [--library folder] [--timings] [--screenshot out.png]
 
 mod app;
+mod ask;
 mod folders;
 mod grid;
 mod library;

@@ -27,7 +27,8 @@ fn page(count: usize) -> Page {
             .unwrap();
     }
     let window = Context::default();
-    let library = Library::new(catalog.clone(), folder.path().into(), &window);
+    let mut library = Library::new(catalog.clone(), folder.path().into(), &window);
+    library.trash = Arc::new(|_| panic!("a made-up photo has no file"));
     let opened = Arc::new(std::sync::Mutex::new(None));
     let open = opened.clone();
     let harness = Harness::builder()
@@ -39,6 +40,8 @@ fn page(count: usize) -> Page {
                 if let Some(id) = library.show(ui) {
                     *open.lock().unwrap() = Some(id);
                 }
+                library.receive(&ui.ctx().clone());
+                library.ask(ui.ctx());
                 library.thumbs.end();
             },
             library,
@@ -231,12 +234,15 @@ fn removing_a_folder_asks_first() {
     let mut page = page(12);
     let root = page.harness.state().tree[0].clone();
     for (button, left) in [("Cancel", 12), ("Remove", 0)] {
-        page.harness.state_mut().removing = Some(root.clone());
+        page.harness
+            .state_mut()
+            .questions
+            .push_back(Question::RemoveFolder(root.clone()));
         page.harness.run_steps(3);
         page.harness.get_by_label(button).click();
         page.harness.run_steps(3);
         assert_eq!(page.catalog.count().unwrap(), left, "{button}");
-        assert!(page.harness.state().removing.is_none());
+        assert!(page.harness.state().questions.is_empty());
     }
 }
 
@@ -287,10 +293,13 @@ fn a_key_that_closes_something_does_nothing_else() {
     assert_eq!(page.selected(), [0, 1, 2]);
 
     let root = page.harness.state().tree[0].clone();
-    page.harness.state_mut().removing = Some(root);
+    page.harness
+        .state_mut()
+        .questions
+        .push_back(Question::RemoveFolder(root));
     page.harness.run_steps(3);
     page.key(Key::Enter); // on Cancel, which has the focus
-    assert!(page.harness.state().removing.is_none());
+    assert!(page.harness.state().questions.is_empty());
     assert_eq!(*page.opened.lock().unwrap(), None);
     assert_eq!(page.catalog.count().unwrap(), 12);
 }
@@ -318,6 +327,8 @@ fn strip(count: usize) -> Page {
                 if let Some(id) = library.strip_keys(&context, Some(first)).or(clicked) {
                     *open.lock().unwrap() = Some(id);
                 }
+                library.receive(&ui.ctx().clone());
+                library.ask(ui.ctx());
                 library.thumbs.end();
             },
             library,
@@ -383,6 +394,8 @@ fn a_picture_of_a_selection_and_its_menu() {
                 theme::apply(ui.ctx());
                 library.thumbs.begin(ui.ctx(), 220);
                 library.show(ui);
+                library.receive(&ui.ctx().clone());
+                library.ask(ui.ctx());
                 library.thumbs.end();
             },
             library,
@@ -409,5 +422,177 @@ fn a_picture_of_a_selection_and_its_menu() {
         harness.step();
     }
     harness.run_steps(10);
+    harness.render().unwrap().save(&file).unwrap();
+    for key in [Key::Escape, Key::Delete] {
+        harness.key_press(key);
+        harness.run_steps(10);
+    }
+    let file = Path::new(&file).with_extension("delete.png");
     harness.render().unwrap().save(file).unwrap();
+}
+
+/// A library of files in a scratch folder. "Trash" is a folder beside them.
+fn page_with_files(count: usize) -> (Page, PathBuf) {
+    let mut page = page(0);
+    let folder = page._folder.path().canonicalize().unwrap();
+    let raw = folder.join("raw");
+    std::fs::create_dir_all(&raw).unwrap();
+    std::fs::create_dir_all(folder.join("trash")).unwrap();
+    let shoot = page.catalog.add_folder(&raw).unwrap();
+    for n in 0..count {
+        let path = raw.join(format!("{n}.CR3"));
+        std::fs::write(&path, format!("photo {n}")).unwrap();
+        let info = FileInfo::default();
+        page.catalog.upsert_photo(shoot, &path, &info).unwrap();
+    }
+    let trash = folder.join("trash");
+    let library = page.harness.state_mut();
+    library.trash = Arc::new(move |path| {
+        if path.ends_with("2.CR3") {
+            return Err("it is full".into());
+        }
+        let to = trash.join(path.file_name().unwrap());
+        std::fs::rename(path, to).map_err(|error| error.to_string())
+    });
+    library.reload_folders();
+    library.reload();
+    page.harness.run_steps(3);
+    (page, folder)
+}
+
+fn files(folder: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+impl Page {
+    fn wait(&mut self) {
+        let start = Instant::now();
+        self.harness.step();
+        while self.harness.state().is_busy() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+            self.harness.step();
+        }
+        self.harness.run_steps(3);
+    }
+
+    fn answer(&mut self, button: &str) {
+        self.harness.get_by_label(button).click();
+        self.harness.run_steps(2);
+        self.wait();
+    }
+}
+
+#[test]
+fn cancel_enter_and_escape_delete_nothing() {
+    let (mut page, folder) = page_with_files(5);
+    page.click(0, Modifiers::NONE);
+    page.click(1, Modifiers::SHIFT);
+    for way in ["Cancel", "Enter", "Escape"] {
+        // By the button too, which then has had the focus.
+        match way {
+            "Cancel" => page.key(Key::Delete),
+            _ => page.harness.get_by_label("Delete...").click(),
+        }
+        page.harness.run_steps(3);
+        page.harness.get_by_label("Delete 2 photos?");
+        // A rating key is not for the photos behind the question.
+        page.key(Key::Num5);
+        match way {
+            "Enter" => page.key(Key::Enter),
+            "Escape" => page.key(Key::Escape),
+            button => page.answer(button),
+        }
+        page.wait();
+        assert!(!page.harness.state().is_asking(), "{way}");
+        assert_eq!(files(&folder.join("raw")).len(), 5, "{way}");
+        assert_eq!(page.stars(), [0; 5], "{way}");
+        assert_eq!(page.selected(), [0, 1], "{way}");
+    }
+}
+
+#[test]
+fn trashing_a_selection_names_what_stays() {
+    let (mut page, folder) = page_with_files(5);
+    page.click(1, Modifiers::NONE);
+    page.click(3, Modifiers::SHIFT);
+    page.key(Key::Num4);
+    page.key(Key::Delete);
+    page.answer("Move to Trash");
+    assert_eq!(files(&folder.join("raw")), ["0.CR3", "2.CR3", "4.CR3"]);
+    assert_eq!(files(&folder.join("trash")), ["1.CR3", "3.CR3"]);
+    assert_eq!(page.stars(), [0, 4, 0]);
+    page.harness.get_by_label("2.CR3: it is full");
+    page.answer("OK");
+    // Still selected, to try again.
+    assert_eq!(page.selected(), [1]);
+    let gone = page.harness.state_mut().take_gone().unwrap();
+    assert_eq!(gone.ids.len(), 2);
+}
+
+#[test]
+fn a_right_click_deletes_only_what_it_is_on() {
+    let (mut page, folder) = page_with_files(5);
+    page.click(0, Modifiers::NONE);
+    page.click(1, Modifiers::SHIFT);
+    page.press(4, PointerButton::Secondary, Modifiers::NONE);
+    page.harness.run_steps(3);
+    page.harness.get_by_label("Delete...").click();
+    page.harness.run_steps(3);
+    page.harness.get_by_label("Delete 4.CR3?");
+    page.answer("Move to Trash");
+    assert_eq!(files(&folder.join("trash")), ["4.CR3"]);
+    // It was the last, so the one before it takes its place.
+    assert_eq!(page.selected(), [3]);
+}
+
+#[test]
+fn removed_photos_are_offered_back_when_the_folder_is_added_by_hand() {
+    let (mut page, folder) = page_with_files(5);
+    let raw = folder.join("raw");
+    let window = page.harness.ctx.clone();
+    page.click(0, Modifiers::NONE);
+    page.key(Key::Delete);
+    page.answer("Remove from deno only");
+    assert_eq!(files(&raw).len(), 5);
+    assert_eq!(page.harness.state().shown.len(), 4);
+    assert_eq!(page.selected(), [0]);
+
+    page.harness
+        .state_mut()
+        .add_folder(raw.clone(), false, &window);
+    page.wait();
+    assert!(!page.harness.state().is_asking());
+    for (answer, left) in [("Leave them out", 1), ("Bring back", 0)] {
+        page.harness
+            .state_mut()
+            .add_folder(raw.clone(), true, &window);
+        page.wait();
+        page.answer(answer);
+        // These files are no real photos, so they are looked for but can't be read.
+        assert_eq!(
+            page.catalog.removed_photos().unwrap().len(),
+            left,
+            "{answer}"
+        );
+    }
+}
+
+#[test]
+fn delete_in_the_strip_is_for_the_open_photo() {
+    let mut page = strip(20);
+    page.key(Key::ArrowRight);
+    page.key(Key::ArrowRight);
+    page.key(Key::Delete);
+    let library = page.harness.state();
+    let Some(Question::Delete(photos)) = library.questions.front() else {
+        panic!("no question");
+    };
+    let ids: Vec<i64> = photos.iter().map(|photo| photo.id).collect();
+    assert_eq!(ids, [library.shown[0]]);
 }

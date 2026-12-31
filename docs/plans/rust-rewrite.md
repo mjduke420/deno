@@ -1,6 +1,6 @@
 # Plan: deno in Rust
 
-Status: steps 1 to 10 done on 2026-12-30, and Mat is happy with the quality. Next: step 10b. Written 2026-12-30.
+Status: steps 1 to 10b done on 2026-12-30, and Mat is happy with the quality. Next: step 11. Written 2026-12-30.
 
 The Python version is frozen: no new features go into it, and everything new is Rust only.
 
@@ -252,10 +252,10 @@ A rated photo that no longer passes the filter stays until the filter or folder 
 grid doesn't move under the mouse.
 Depends on: 2, 9
 
-### Step 10b: Delete photos
-Files: `crates/deno-core/src/{delete,catalog,scan}.rs`, `crates/deno-app/src/library.rs`
-Do: the delete dialog and both kinds of delete, for one photo or many. Use the desktop's Trash (the
-`trash` crate, or `gio trash`; check it first), so files can be restored from Files. For each photo:
+### Step 10b: Delete photos (done)
+Files: `crates/deno-core/src/{delete,catalog,scan}.rs`, `crates/deno-app/src/{library,ask}.rs`
+Do: the delete dialog and both kinds of delete, for one photo or many. Use the desktop's Trash through
+`gio trash` (the `trash` crate is no longer maintained), so files can be restored from Files. For each photo:
 trash the file, then remove its row, thumbnail and stored denoise result. Run it off the window's
 thread, with progress. If the open photo is deleted, close it before its edits are saved. Record
 name, size and path of every deleted photo in a new `removed_photos` table, which Python ignores.
@@ -265,6 +265,9 @@ Acceptance: tests use scratch folders only, never `~/RAW`; a trashed file is res
 when the 3rd of 5 files cannot be trashed, the other 4 go and the 3rd keeps its file, rating and
 edits; "Remove from deno only" leaves the file and survives a rescan; Cancel changes nothing.
 Test: `cargo test -p deno-core delete`
+Left for later: the import marks (step 12) read `removed_photos`, which has name and size. The table keeps
+one entry per path. A file restored from the Trash is found again by "Look for new photos", but its
+rating and edits are gone.
 Depends on: 10
 
 ### Step 11: The other Develop panels

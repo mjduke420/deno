@@ -12,15 +12,19 @@ pub const QUALITY: u8 = 85;
 /// The file for a photo's thumbnail, whether or not it exists yet. A photo that has changed gets
 /// another one, so an old thumbnail is never shown for it.
 pub fn path_for(folder: &Path, photo: &Path) -> std::io::Result<PathBuf> {
+    Ok(folder.join(format!("{}.jpg", key(photo)?)))
+}
+
+/// What everything kept for a photo is named after: its path, time and size.
+pub fn key(photo: &Path) -> std::io::Result<String> {
     let photo = photo.canonicalize()?;
     let file = photo.metadata()?;
     let modified = i128::from(file.mtime()) * 1_000_000_000 + i128::from(file.mtime_nsec());
     let identity = format!("{}|{modified}|{}", photo.display(), file.len());
-    let name: String = Sha256::digest(identity.as_bytes())
+    Ok(Sha256::digest(identity.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok(folder.join(format!("{name}.jpg")))
+        .collect())
 }
 
 /// Forget a photo's thumbnail. Nothing to do if the photo's file is already gone.

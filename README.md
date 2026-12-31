@@ -12,8 +12,8 @@ There are two versions in this repo.
   library, culling, develop with AI denoise, camera import and batch export. It gets no new features.
 - **Rust version** (`crates/`, plan in `docs/plans/rust-rewrite.md`): reads CR2 and CR3 files, renders
   them with every develop slider, and exports JPEGs from the command line. Its window has the
-  library (folders, filters, ratings, flags, labels) and opens a photo with the Basic sliders, but
-  does not save edits yet. No deleting, AI denoise or camera import yet.
+  library (folders, filters, ratings, flags, labels, delete) and opens a photo with the Basic sliders, but
+  does not save edits yet. No AI denoise or camera import yet.
 
 Only CR3 files from a Canon EOS R8 have been tested so far.
 
@@ -184,6 +184,10 @@ takes a Lightroom JPEG or `.xmp` sidecar.
 
 The window uses the Python version's catalog and thumbnails in `~/RawDenoise`. Before it first opens
 the catalog it copies it to `catalog-before-rust.db` in the same folder.
+
+Delete asks each time: move the RAW files to the desktop's Trash (needs `gio`, part of GLib), or only
+take them out of deno. The Python version doesn't know which photos were only taken out, so a rescan
+there adds them again.
 
 ## Tests
 

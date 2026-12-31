@@ -5,6 +5,7 @@
 //!
 //! One connection behind a lock, since scans and exports run on other threads.
 
+use std::collections::HashMap;
 use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -146,6 +147,15 @@ impl Photo {
     pub fn has_edits(&self) -> bool {
         self.edits_json.is_some() && !self.edits().is_default()
     }
+}
+
+/// A photo that was deleted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Removed {
+    pub filename: String,
+    pub file_size: Option<i64>,
+    /// Or only taken out of the catalog, with the file left where it was.
+    pub in_trash: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -406,6 +416,65 @@ impl Catalog {
         )
     }
 
+    // ---------- deleted photos ----------
+
+    /// Take a photo out, with its rating and edits, and remember that it was deleted.
+    pub fn remove_photo(&self, photo: &Photo, in_trash: bool) -> Result<()> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO removed_photos (path, filename, file_size, in_trash, removed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                photo.path,
+                photo.filename,
+                photo.info.file_size,
+                in_trash,
+                timestamp()
+            ],
+        )?;
+        transaction.execute("DELETE FROM photos WHERE id = ?1", [photo.id])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Photos that were deleted, by path.
+    pub fn removed_photos(&self) -> Result<HashMap<String, Removed>> {
+        let found = self.rows(
+            "SELECT path, filename, file_size, in_trash FROM removed_photos",
+            [],
+            |row| {
+                let removed = Removed {
+                    filename: row.get(1)?,
+                    file_size: row.get(2)?,
+                    in_trash: row.get(3)?,
+                };
+                Ok((row.get(0)?, removed))
+            },
+        )?;
+        Ok(found.into_iter().collect())
+    }
+
+    /// Forget that a photo was deleted.
+    pub fn forget_removed(&self, path: &str) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM removed_photos WHERE path = ?1", [path])?;
+        Ok(())
+    }
+
+    /// Let the next scan of a folder find the photos that were only removed from deno.
+    pub fn bring_back(&self, folder: &Path) -> Result<usize> {
+        let inside = format!(
+            "{}{MAIN_SEPARATOR}",
+            catalog_path(folder)?.trim_end_matches(MAIN_SEPARATOR)
+        );
+        Ok(self.lock().execute(
+            "DELETE FROM removed_photos
+             WHERE in_trash = 0 AND substr(path, 1, length(?1)) = ?1",
+            [inside],
+        )?)
+    }
+
     /// How many photos there are, whatever the filter.
     pub fn count(&self) -> Result<usize> {
         let sql = format!("SELECT COUNT(*) FROM photos WHERE {}", photos_only());
@@ -611,6 +680,14 @@ const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS settings (
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
+    );
+    -- Only the Rust version knows this one.
+    CREATE TABLE IF NOT EXISTS removed_photos (
+        path       TEXT PRIMARY KEY,
+        filename   TEXT NOT NULL,
+        file_size  INTEGER,
+        in_trash   INTEGER NOT NULL,
+        removed_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_photos_folder ON photos(folder_id);
     CREATE INDEX IF NOT EXISTS idx_photos_rating ON photos(rating);

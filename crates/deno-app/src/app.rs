@@ -92,7 +92,7 @@ impl App {
                 .join("RawDenoise"),
         };
         let catalog = Arc::new(Catalog::open_library(&folder)?);
-        let library = Library::new(catalog, folder.join("thumbs"), &context.egui_ctx);
+        let library = Library::new(catalog, folder, &context.egui_ctx);
         let has_photo = options.photo.is_some();
         let mut app = Self {
             page: Page::Library,
@@ -148,6 +148,8 @@ impl App {
             self.go_to(Page::Develop);
         } else if let Some(photo) = self.library.photo(id) {
             self.open(PathBuf::from(&photo.path), window);
+        } else {
+            self.next = None;
         }
     }
 
@@ -158,8 +160,32 @@ impl App {
         }
     }
 
+    /// Let go of the open photo if it was deleted. In Develop the next one takes its place.
+    fn close_deleted(&mut self, window: &Context) {
+        let Some(gone) = self.library.take_gone() else {
+            return;
+        };
+        if self.next.is_some_and(|(id, _)| gone.ids.contains(&id)) {
+            self.next = None;
+        }
+        if !self.current.is_some_and(|id| gone.ids.contains(&id)) {
+            return;
+        }
+        self.current = None;
+        self.loading = None;
+        self.photo = None;
+        self.message = None;
+        self.edits = EditState::default();
+        self.preview.close();
+        if self.page == Page::Develop
+            && let Some(next) = gone.next
+        {
+            self.open_by_id(next, window);
+        }
+    }
+
     fn keys(&mut self, context: &Context) {
-        if context.text_edit_focused() {
+        if self.library.is_asking() || context.text_edit_focused() {
             return;
         }
         let (library, develop, folder) = context.input_mut(|input| {
@@ -397,6 +423,8 @@ impl App {
             let card = card.map(|problem| format!("Showing the last picture: {problem}"));
             if let Some(text) = card.as_ref().or(self.message.as_ref()) {
                 ui.colored_label(theme::WARNING, text);
+            } else if let Some(text) = &self.library.message {
+                ui.label(RichText::new(text).color(theme::TEXT_DIM));
             }
             if let Some(photo) = &self.photo {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -451,12 +479,13 @@ impl eframe::App for App {
         if let Some(path) = dropped {
             if path.is_dir() {
                 self.go_to(Page::Library);
-                self.library.add_folder(path, context);
+                self.library.add_folder(path, true, context);
             } else {
                 self.open(path, context);
             }
         }
         self.library.receive(context);
+        self.close_deleted(context);
         self.keys(context);
     }
 
@@ -483,6 +512,7 @@ impl eframe::App for App {
             Page::Library => self.library_page(ui),
             Page::Develop => self.develop_page(ui),
         }
+        self.library.ask(ui.ctx());
         self.library.thumbs.end();
         if self.page == Page::Library && self.library.thumbs.is_idle() && !self.library.is_busy() {
             self.photograph_the_window(ui.ctx());
