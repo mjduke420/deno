@@ -18,7 +18,7 @@ fn half_size_decodes_match() {
     let mut worst = 0.0_f64;
     let mut portraits = 0;
     let mut wrong = Vec::new();
-    for reference in deno_reference::with_photos() {
+    for reference in deno_reference::all() {
         let photo = read(&reference.info.path).unwrap();
         let expected = reference.pixels("decode_small.npy");
         let half = photo.half_size();

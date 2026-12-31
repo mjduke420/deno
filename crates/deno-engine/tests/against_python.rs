@@ -53,39 +53,27 @@ fn stages_match() {
             line += &format!("  {stage:?} {mean:.4} (most {most:.2})");
             worst = worst.max(mean);
         }
-        println!("{:<14}{line}", reference.name);
+        // Everything together, up to sharpening.
+        let edits = EditState::from_json(Some(&reference.info.edits.to_string()));
+        let ours = develop(
+            Stage::Finished,
+            input.width,
+            input.height,
+            &input.values,
+            &edits.tone,
+            &edits.look,
+        );
+        let expected = reference.pixels("stages/09_before_sharpening.npy");
+        let scaled: Vec<f32> = expected.values.iter().map(|value| value * 255.0).collect();
+        let (mean, most) = difference(ours.iter().map(|value| value * 255.0), &scaled);
+        worst = worst.max(mean);
+        println!(
+            "{:<14}{line}  Finished {mean:.4} (most {most:.2})",
+            reference.name
+        );
     }
     assert!(worst < 0.1, "off by {worst} levels of 255");
 }
-
-/// Controls whose whole effect is in the tone half.
-const TONE_HALF: [&str; 25] = [
-    "temperature",
-    "tint",
-    "exposure",
-    "contrast",
-    "highlights",
-    "shadows",
-    "whites",
-    "blacks",
-    "clarity",
-    "texture",
-    "curve_shadows",
-    "curve_darks",
-    "curve_lights",
-    "curve_highlights",
-    "curve_master",
-    "curve_red",
-    "curve_green",
-    "curve_blue",
-    "shadow_tint",
-    "red_hue",
-    "red_sat",
-    "green_hue",
-    "green_sat",
-    "blue_hue",
-    "blue_sat",
-];
 
 #[test]
 #[ignore = "needs the recorded references: see tests/reference/README.md"]
@@ -93,12 +81,10 @@ fn sliders_match_at_both_ends() {
     let (mut worst, mut compared) = (0.0_f64, 0);
     for reference in deno_reference::all() {
         for name in reference.list("sliders_no_detail") {
-            let control = name.rsplit_once('-').unwrap().0;
-            if !TONE_HALF.contains(&control) {
-                continue;
-            }
-            let edits =
+            let mut edits =
                 EditState::from_json(Some(&reference.text(&format!("sliders/{name}.json"))));
+            edits.look.sharpen_amount = 0.0;
+            edits.look.color_noise = 0.0;
             let input = reference.pixels("decode_small.npy");
             let ours = develop(
                 Stage::Finished,
@@ -119,6 +105,6 @@ fn sliders_match_at_both_ends() {
         }
     }
     println!("{compared} renders, the worst {worst:.4} levels off on average");
-    assert_eq!(compared, 4 * 2 * TONE_HALF.len());
+    assert_eq!(compared, 3 * 135);
     assert!(worst < 0.1);
 }

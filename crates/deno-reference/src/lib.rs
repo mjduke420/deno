@@ -33,17 +33,6 @@ pub struct Pixels {
     pub values: Vec<f32>,
 }
 
-/// Those whose RAW file is still there, for tests that have to read it.
-pub fn with_photos() -> Vec<Reference> {
-    let (found, gone): (Vec<_>, Vec<_>) = all()
-        .into_iter()
-        .partition(|reference| reference.info.path.exists());
-    for reference in gone {
-        println!("{:<14} not tested: the photo is gone", reference.name);
-    }
-    found
-}
-
 /// Every photo recorded, in order.
 pub fn all() -> Vec<Reference> {
     let folder = std::env::var_os("DENO_REFERENCE").map_or_else(

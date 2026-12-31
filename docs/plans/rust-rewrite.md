@@ -1,13 +1,14 @@
 # Plan: deno in Rust
 
-Status: steps 1 to 5 done on 2026-12-30. Next: step 6. Written 2026-12-30.
+Status: steps 1 to 6 done on 2026-12-30. Next: step 7. Written 2026-12-30.
 
 The Python version is frozen: no new features go into it, and everything new is Rust only.
 
 ## Goal
 
 deno as a native Linux program: one binary, no Python, no PyTorch. It does what the Python
-version does today and its photos look the same. RAW files only.
+version does today and its photos look the same. Canon RAW files only (CR3 and
+CR2; Mat, 2026-12-30): the TG-5 photos are gone, and Olympus support went with them.
 
 Why it is worth doing:
 
@@ -21,7 +22,7 @@ over unchanged. Quality work continues separately, in whichever version is curre
 
 **Done means**
 
-1. For 20 reference photos, Rust and Python exports differ by a mean of at most 1 level out of
+1. For 17 reference photos, Rust and Python exports differ by a mean of at most 1 level out of
    255 at 1500 px, and at most 2 levels at full size (demosaic excepted, see step 4).
 2. Every feature in "What exists now" works, or is listed as dropped.
 3. The three additions under "New in the Rust version" work.
@@ -89,7 +90,7 @@ nothing to reset.
   is the same. Black level differs by 1.
 - Found in step 3, all handled in `deno-raw`: LibRaw scales a photo by its brightest pixel when that
   is within 25% of white; rawler renames lenses ("RF 50mm" for "RF50mm"), which would have switched
-  the lens profiles off; and rawler puts the TG-5's black levels on the wrong filter colours.
+  the lens profiles off.
 - **A bug in the Python half-size decode:** it is not trimmed to the photo's frame (3011 x 2012, not
   3000 x 2000). deno never uses it, but `tools/fit_profile.py` does, so the lens profiles were fitted
   with photos 0.4% off in scale. Fix it before the next fit, and compare the result.
@@ -127,11 +128,11 @@ Riskiest first. After each step there is something to run. `cargo fmt --check`, 
 
 ### Step 1: Record what the Python version renders (done)
 Files: `tools/make_reference.py`, `tests/reference/README.md`
-Do: choose 20 RAWs covering both lenses, the TG-5, high ISO, blown highlights, portrait
+Do: choose RAWs covering both lenses, high ISO, blown highlights, portrait
 orientation, and IMG_6870. For each, save the settings as JSON, the linear decode at 1500 px, the
 output after each engine stage at 1500 px, and the final render. Also one render per slider at
 -100 and +100. Store outside git, since they are large.
-Acceptance: re-running gives identical files; a listing shows 20 photos and every slider.
+Acceptance: re-running gives identical files; a listing shows 17 photos and every slider.
 Test: `.venv/bin/python -m tools.make_reference --check`
 Depends on: none
 
@@ -152,7 +153,7 @@ Do: decode with rawler, then apply LibRaw's black and white levels, white balanc
 camera-to-ProPhoto matrix. Put the levels per camera in a table with a comment on why. Handle the
 crop and orientation.
 Acceptance: half-size output (no demosaic needed) is within 0.5/255 of the reference decode for
-all 20 photos, including portrait ones.
+all 17 photos, including portrait ones.
 Test: `cargo test -p deno-raw -- --include-ignored`
 Depends on: 1
 
@@ -175,18 +176,19 @@ Files: `crates/deno-engine/src/{lib,color,curves,profile}.rs`, `shaders/{common,
 Do: exposure, white balance, calibration, camera profile table, Highlights/Shadows, clarity,
 texture, the slider curve and the point curves. Read the numbers from `profile.npz`, converted to
 a plain binary file by a small Python script. Curves are built on the CPU and uploaded.
-Acceptance: each stage within 1/255 mean of the reference on all 20 photos; the Python tests for
+Acceptance: each stage within 1/255 mean of the reference on all 17 photos; the Python tests for
 "no slider reverses tones" ported and passing.
 Test: `cargo test -p deno-engine -- --include-ignored`
 Measured on the 3090: 1.7 ms at 1920x1280 with regions, clarity, texture and curves in use, 25 ms at 24 megapixels.
 Depends on: 1, 3
 
-### Step 6: The engine, colour half
-Files: `shaders/color.wgsl`, `crates/deno-engine/src/lib.rs`
+### Step 6: The engine, colour half (done: matches to 0.001/255)
+Files: `shaders/color.wgsl`, `crates/deno-engine/src/{grading,lib}.rs`
 Do: mixer, vibrance, saturation, grading, dehaze's colour part, output encoding.
 Acceptance: final render within 1/255 mean of the reference, sharpening off; the direction tests
 for every colour slider ported and passing.
 Test: `cargo test -p deno-engine -- --include-ignored`
+Measured on the 3090: too little to notice, still 1.7 ms at 1920x1280 and 25 ms at 24 megapixels.
 Depends on: 5
 
 ### Step 7: Detail and lens corrections

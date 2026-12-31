@@ -30,8 +30,8 @@ from tools.make_reference import PHOTOS, REPO, reference_folder
 
 CLI = REPO / "target" / "release" / "deno-cli"
 CROP_WIDTH, CROP_HEIGHT = 480, 360
-# The rose, sunlight, high ISO, portrait, birds and winter light, and the TG-5.
-SHOWN = (0, 1, 2, 7, 9, 10, 12, 13, 14, 15, 17, 18)
+# The rose, sunlight, high ISO, portrait, birds and winter light.
+SHOWN = (0, 1, 2, 7, 9, 10, 12, 13, 14, 15)
 
 
 def develop(linear: np.ndarray, info: dict) -> np.ndarray:
@@ -94,7 +94,7 @@ def photo_section(folder: Path, why: str, scratch: Path) -> str:
     <figure><figcaption>Python, today</figcaption><div class="view"><img src="{embedded(theirs[crop])}"></div></figure>
     <figure><figcaption>Rust, new</figcaption><div class="view"><img src="{embedded(ours[crop])}"></div></figure>
   </div>""")
-    lens = info["lens_model"] or "Olympus TG-5"
+    lens = info["lens_model"] or "Unknown lens"
     title = f"{Path(info['path']).name}: {why}"
     return f"""<section>
   <h2>{html.escape(title)}</h2>

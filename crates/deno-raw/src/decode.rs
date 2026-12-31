@@ -115,10 +115,7 @@ fn decode(source: &RawSource) -> Result<RawPhoto, String> {
     }
 
     let sensor = raw.data.as_f32();
-    let reported = raw.blacklevel.as_bayer_array();
-    let black = known.map_or(reported, |camera| {
-        camera.black_order.map(|index| reported[index])
-    });
+    let black = raw.blacklevel.as_bayer_array();
     let white = known.map_or(raw.whitelevel.as_bayer_array()[0], |camera| camera.white);
     let range = brightest(&sensor, raw.width, active, black, white);
 

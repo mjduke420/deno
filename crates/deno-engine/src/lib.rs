@@ -5,11 +5,11 @@
 //! can't drift apart. Works in linear ProPhoto, which is wide enough that a red rose is not
 //! clipped before its first adjustment; sRGB only happens at the very end.
 //!
-//! Still to come (steps 6 and 7 of the plan): mixer, vibrance, saturation, dehaze's effect on
-//! colour, grading, sharpening, colour noise and lens corrections.
+//! Still to come (step 7 of the plan): sharpening, colour noise and lens corrections.
 
 mod color;
 mod curves;
+mod grading;
 mod profile;
 
 use deno_core::settings::{LookSettings, ToneSettings};
@@ -48,6 +48,7 @@ pub struct Engine {
     open: Kernel,
     apply_curves: Kernel,
     finish: Kernel,
+    finish_with_color: Kernel,
     reduce: Kernel,
     blur: Kernel,
     follow: Kernel,
@@ -81,9 +82,14 @@ struct Step {
 impl Engine {
     pub fn new(gpu: &Gpu) -> Result<Self, Error> {
         const COMMON: &str = include_str!("shaders/common.wgsl");
-        let [open, apply_curves, finish] = gpu.kernels(
-            &[COMMON, include_str!("shaders/tone.wgsl")].concat(),
-            ["open", "apply_curves", "finish"],
+        let [open, apply_curves, finish, finish_with_color] = gpu.kernels(
+            &[
+                COMMON,
+                include_str!("shaders/tone.wgsl"),
+                include_str!("shaders/color.wgsl"),
+            ]
+            .concat(),
+            ["open", "apply_curves", "finish", "finish_with_color"],
         )?;
         let [reduce, blur, follow, move_regions, local_contrast] = gpu.kernels(
             &[COMMON, include_str!("shaders/around.wgsl")].concat(),
@@ -93,6 +99,7 @@ impl Engine {
             open,
             apply_curves,
             finish,
+            finish_with_color,
             reduce,
             blur,
             follow,
@@ -177,11 +184,14 @@ impl Engine {
                 );
             }
             if stage >= Stage::Finished {
-                job.add(
-                    &self.finish,
-                    job.size,
-                    [(0, &settings), (2, &job.photo.clone())],
-                );
+                let photo = job.photo.clone();
+                if let Some(colors) = grading::colors(tone, look) {
+                    let colors = gpu.uniform("colour settings", &colors);
+                    let buffers = [(0, &settings), (2, &photo), (5, &colors)];
+                    job.add(&self.finish_with_color, job.size, buffers);
+                } else {
+                    job.add(&self.finish, job.size, [(0, &settings), (2, &photo)]);
+                }
             }
             gpu.run(&job.passes);
             Photo {

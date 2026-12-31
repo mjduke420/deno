@@ -129,6 +129,163 @@ fn black_stays_black_with_shadows_up() {
     assert!(black.into_iter().all(|value| value < 0.02), "{black:?}");
 }
 
+/// An on-screen colour as the linear ProPhoto a photo would hold.
+fn on_screen(color: [f32; 3]) -> [f32; 3] {
+    let linear = color.map(|value| ((value + 0.055) / 1.055).powf(2.4));
+    [
+        [0.52927, 0.33008, 0.14061],
+        [0.09837, 0.87346, 0.02816],
+        [0.01688, 0.11767, 0.86544],
+    ]
+    .map(|row: [f32; 3]| row.iter().zip(linear).map(|(a, b)| a * b).sum())
+}
+
+/// How far a colour is from grey.
+fn spread(color: [f32; 3]) -> f32 {
+    color.into_iter().fold(0.0, f32::max) - color.into_iter().fold(1.0, f32::min)
+}
+
+/// Position on the colour wheel, in turns.
+fn hue([red, green, blue]: [f32; 3]) -> f32 {
+    (3.0_f32.sqrt() * (green - blue))
+        .atan2(2.0 * red - green - blue)
+        .rem_euclid(std::f32::consts::TAU)
+        / std::f32::consts::TAU
+}
+
+/// A pure example of each mixer colour, from red to magenta.
+const EXAMPLES: [[f32; 3]; 8] = [
+    [1.0, 0.0, 0.0],
+    [1.0, 0.5, 0.0],
+    [1.0, 1.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 1.0, 1.0],
+    [0.0, 0.0, 1.0],
+    [0.5, 0.0, 1.0],
+    [1.0, 0.0, 1.0],
+];
+
+fn only(band: usize, value: f64) -> [f64; 8] {
+    std::array::from_fn(|index| if index == band { value } else { 0.0 })
+}
+
+#[test]
+fn colour_strength_sliders_go_the_right_way() {
+    type Set = fn(&mut EditState, f64);
+    let muted = [0.55, 0.4, 0.35];
+    let sliders: [(&str, [f32; 3], Set); 5] = [
+        ("saturation", muted, |edits, x| edits.tone.saturation = x),
+        ("vibrance", muted, |edits, x| edits.tone.vibrance = x),
+        ("red", [0.7, 0.4, 0.4], |edits, x| edits.look.red_sat = x),
+        ("green", [0.4, 0.7, 0.4], |edits, x| {
+            edits.look.green_sat = x
+        }),
+        ("blue", [0.4, 0.4, 0.7], |edits, x| edits.look.blue_sat = x),
+    ];
+    for (name, color, set) in sliders {
+        let [down, still, up] = [-60.0, 0.0, 60.0].map(|x| {
+            let mut edits = EditState::default();
+            set(&mut edits, x);
+            spread(flat(on_screen(color), &edits))
+        });
+        assert!(down < still && still < up, "{name}: {down} {still} {up}");
+    }
+}
+
+#[test]
+fn saturation_all_the_way_down_is_black_and_white() {
+    let edits = toned(|tone| tone.saturation = -100.0);
+    assert!(spread(flat(on_screen([0.8, 0.3, 0.2]), &edits)) < 0.01);
+}
+
+#[test]
+fn greys_stay_as_grey_as_the_camera_profile_leaves_them() {
+    let mut edits = looked(|look| {
+        look.red_hue = 60.0;
+        look.green_sat = -50.0;
+        look.blue_hue = -40.0;
+        look.hue = [100.0; 8];
+    });
+    edits.tone.contrast = 40.0;
+    for step in 0..=20 {
+        let grey = on_screen([step as f32 / 20.0; 3]);
+        let before = spread(flat(grey, &toned(|tone| tone.contrast = 40.0)));
+        let after = spread(flat(grey, &edits));
+        assert!(after < before + 0.01, "{step}: {before} became {after}");
+    }
+}
+
+#[test]
+fn mixer_hue_moves_each_colour_towards_the_next() {
+    for (band, example) in EXAMPLES.into_iter().enumerate() {
+        let color = on_screen(example.map(|value| value * 0.4 + 0.3));
+        let before = hue(flat(color, &EditState::default()));
+        let after = hue(flat(color, &looked(|look| look.hue = only(band, 60.0))));
+        let turned = (after - before + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(turned > 0.0 && turned < 0.2, "{band}: {before} to {after}");
+    }
+}
+
+#[test]
+fn each_mixer_colour_is_reached_by_its_own_slider() {
+    for (band, example) in EXAMPLES.into_iter().enumerate() {
+        let color = on_screen(example.map(|value| value * 0.6 + 0.2));
+        let left: Vec<f32> = (0..8)
+            .map(|slider| {
+                let edits = looked(|look| look.saturation = only(slider, -100.0));
+                spread(flat(color, &edits))
+            })
+            .collect();
+        let most = (0..8).min_by(|&a, &b| left[a].total_cmp(&left[b]));
+        assert_eq!(most, Some(band), "{left:?}");
+    }
+}
+
+#[test]
+fn mixer_luminance_moves_brightness() {
+    let green = on_screen([0.4, 0.7, 0.4]);
+    let [down, up] =
+        [-60.0, 60.0].map(|x| flat(green, &looked(|look| look.luminance = only(3, x)))[1]);
+    assert!(down < up - 0.05, "{down} {up}");
+}
+
+#[test]
+fn grading_tints_the_zone_it_names() {
+    let edits = looked(|look| {
+        look.shadow_hue = 240.0;
+        look.shadow_sat = 60.0;
+    });
+    let blueness = |level: f32| {
+        let [after, before] = [&edits, &EditState::default()].map(|edits| {
+            let [red, _, blue] = flat(on_screen([level; 3]), edits);
+            blue - red
+        });
+        after - before
+    };
+    let (dark, light) = (blueness(0.1), blueness(0.9));
+    assert!(dark > 0.03 && light.abs() < 0.02, "{dark} {light}");
+}
+
+/// Black has no hue to work out, which must not end in anything but a number.
+#[test]
+fn black_and_white_survive_every_colour_slider() {
+    let mut edits = looked(|look| {
+        look.hue = [100.0; 8];
+        look.saturation = [100.0; 8];
+        look.luminance = [100.0; 8];
+        look.global_sat = 100.0;
+        look.global_lum = 100.0;
+    });
+    edits.tone.vibrance = 100.0;
+    edits.tone.saturation = 100.0;
+    edits.tone.dehaze = 100.0;
+    for (level, expected) in [(0.0, 0.0), (1.0, 1.0)] {
+        for value in flat([level; 3], &edits) {
+            assert!((value - expected).abs() < 0.05, "{level} became {value}");
+        }
+    }
+}
+
 #[test]
 fn a_channel_curve_only_moves_its_channel() {
     let bump = Curve::new([(0.0, 0.0), (128.0, 170.0), (255.0, 255.0)]).unwrap();
@@ -197,9 +354,14 @@ fn a_preview_predicts_the_export() {
         clarity: 30.0,
         texture: 30.0,
         dehaze: 20.0,
+        vibrance: 30.0,
         ..Default::default()
     };
-    let look = LookSettings::default();
+    let look = LookSettings {
+        hue: [20.0; 8],
+        midtone_sat: 20.0,
+        ..Default::default()
+    };
     let export = halved(&develop(
         Stage::Finished,
         width,
