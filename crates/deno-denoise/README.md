@@ -1,7 +1,8 @@
 # deno-denoise
 
 Takes the noise out of a RAW photo before it is demosaiced, on the graphics card. This is a port of
-the lab's BGP network ("bounded gain pyramid") to WGSL compute shaders.
+the lab's BGP network ("bounded gain pyramid") to WGSL compute shaders, and of its variant BGPP
+("bounded gain pyramid with a pilot").
 
 It is not used by the app or by export yet. It gets wired in once the model is shown to beat the
 other ways of denoising.
@@ -28,6 +29,26 @@ A photo is done in tiles of 512 x 512 packed pixels that overlap by 48 and are b
 ramps, after mirroring 32 pixels all round the photo. This is the same as `denoise_full` in the
 lab's `infer.py`.
 
+## BGPP
+
+BGPP is the same up to the U-Net. Then:
+
+1. A pilot head (a 1x1 convolution on the finest features) makes a rough clean photo: the photo
+   plus the head times 4 times the noise there, `sqrt(a * blur(x) + b)`, with `x` blurred by the
+   same 5 tap blur as the pyramid.
+2. The pilot gets the same white balance, colour and pyramid as the photo.
+3. In each band, every 4x4 window of the photo and of the pilot goes into the DCT. The noise
+   power `v` of a coefficient is the mean of (photo - pilot) squared over the `win` by `win`
+   windows around it (those that exist). The gain is the Wiener gain `p^2 / (p^2 + v)`, moved by
+   the logit the head of that band gives, so still between 0 and 1.
+
+Its heads start at zero, so an untrained BGPP all but gives back the photo (the Wiener gains stop
+just short of 1).
+
+On the card the coefficients of one band at a time go to a buffer for the photo and one for the
+pilot, and `v` is a sum along the rows and then down the columns, so no more than three such
+buffers are ever held.
+
 ## Use
 
 ```rust
@@ -43,8 +64,9 @@ let clean = denoiser.denoise_packed(&gpu, &packed, width, height, noise, balance
 ## Weights
 
 `weights/bgp.weights` is built into the crate. To use a newly trained network, export it with the
-lab's `export_weights.py` and replace the file. The header gives the levels and the widths of the
-U-Net, so other sizes need no code change. The file is read strictly: a missing tensor, a wrong
+lab's `export_weights.py` and replace the file. The header says which model it is (`"model"`:
+`"bgp"` or `"bgpp"`, and for BGPP `"win"`), and gives the levels and the widths of the U-Net, so
+a BGPP file or other sizes need no code change. The file is read strictly: a missing tensor, a wrong
 shape, a short file or a value that is not a number is an error that says what is wrong.
 
 The trained network has very large values inside it (up to about 100000), so it has to run in
@@ -69,10 +91,15 @@ cargo test --release -p deno-denoise -- --ignored --nocapture
   the lab's `export_weights.py`. Largest difference about 0.01 DN.
 - `tiles_as_the_lab_does`: the same for a larger made up image in tiles of 128, written by the
   lab's `export_tiled_reference.py` from the same weights file. Largest difference about 0.003 DN.
-- Gains of one change nothing, tiled and untiled agree, and broken weights files and bad input
+- `bgpp_matches_pytorch` and `bgpp_tiles_as_the_lab_does`: the same for BGPP, from
+  `tests/data/bgpp.weights`, written with the references by the lab's `export_bgpp_reference.py`
+  (a briefly trained network with noise added to its heads, as trained heads are not yet at
+  hand). Largest difference about 0.008 DN whole and 0.002 DN tiled. Run the tiled one through
+  `export_tiled_reference.py` with that weights file.
+- Gains of one change nothing, an untrained BGPP changes next to nothing, tiled and untiled agree, and broken weights files and bad input
   are errors.
 
-If the weights change, the two reference files in `tests/data` have to be written again from the
+If the weights change, the reference files in `tests/data` have to be written again from the
 new weights file.
 
 ## How it is to plug in

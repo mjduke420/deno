@@ -5,6 +5,9 @@
 //! U-Net says how much of each coefficient to keep, between none and all of it. The coarsest
 //! level is kept as it is, so large areas cannot change colour.
 //!
+//! The variant BGPP also has a pilot head that makes a rough clean photo; the gains are Wiener
+//! gains from the noise seen against it, nudged by the heads. The weights file says which it is.
+//!
 //! It works on packed Bayer: four channels (R, G1, G2, B) at half size, in sensor values with
 //! the black level taken away and nothing clipped. See the README for how it is to plug into
 //! decoding.
