@@ -5,6 +5,9 @@ struct Level {
     width: u32, // of the level this pass makes
     height: u32,
     win: u32, // BGPP's noise window
+    // For noise from the model: the noise power of each DCT coefficient of this band, u * 4 + v,
+    // for unit noise.
+    gain: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(0) var<uniform> level: Level;
@@ -210,12 +213,41 @@ fn wiener(@builtin(global_invocation_id) id: vec3<u32>) {
         sum += source[(channel * windows.y + r) * windows.x + q];
     }
     let v = sum / f32((rows.y - rows.x + 1u) * (columns.y - columns.x + 1u));
-    let at = id.y * windows.x + q;
+    shrink(id.y * windows.x + q, channel, p, q, v);
+}
+
+// The Wiener gain p^2 / (p^2 + v), nudged by the head's logit, on the noisy coefficient at `at`
+// in `result`. `other` holds the pilot's coefficients.
+fn shrink(at: u32, channel: u32, p: u32, q: u32, v: f32) {
     let power = other[at] * other[at];
     let gain = clamp(power / (power + v + 1e-6), 1e-4, 1.0 - 1e-4);
     // sigmoid(logit(gain) + nudge), without the logit.
     let nudge = nudges[channel * level.width * level.height + gain_at(p, q)];
     result[at] *= gain / (gain + (1.0 - gain) * exp(-nudge));
+}
+
+// BGPP with noise from the model, instead of `across` and `wiener`: v is the noise variance of
+// the band's pixels (`source`, one value per pixel and channel), as the mean over the 4x4 window
+// with the nearest pixel past the edges, times the gain of this coefficient.
+@compute @workgroup_size(8, 8)
+fn known(@builtin(global_invocation_id) id: vec3<u32>) {
+    let windows = windows();
+    if id.x >= windows.x || id.y >= windows.y * 64u { return; }
+    let channel = id.y / windows.y;
+    let p = id.y % windows.y;
+    let q = id.x;
+    let c = channel / 16u;
+    let k = channel % 16u;
+    var sum = 0.0;
+    for (var a = 0u; a < 4u; a++) {
+        let row = u32(clamp(i32(p + a) - 3, 0, i32(level.height) - 1));
+        let start = (c * level.height + row) * level.width;
+        for (var b = 0u; b < 4u; b++) {
+            sum += source[start + u32(clamp(i32(q + b) - 3, 0, i32(level.width) - 1))];
+        }
+    }
+    let v = sum / 16.0 * level.gain[k / 4u][k % 4u];
+    shrink(id.y * windows.x + q, channel, p, q, v);
 }
 
 // The band back from its shrunk coefficients, the average of the 16 windows over each pixel,

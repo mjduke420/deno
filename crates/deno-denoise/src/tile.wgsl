@@ -25,6 +25,8 @@ struct Tile {
 // For BGPP: what the pilot head said, and the pilot's colour image made from it.
 @group(0) @binding(6) var<storage, read> head: array<f32>;
 @group(0) @binding(7) var<storage, read_write> rough: array<f32>;
+// For noise from the model: the noise variance of the colour image.
+@group(0) @binding(8) var<storage, read_write> variance: array<f32>;
 
 // 1 4 6 4 1, over 16, as in pyramid.wgsl.
 const BLUR = array(0.0625, 0.25, 0.375, 0.25, 0.0625);
@@ -92,6 +94,19 @@ fn pilot(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= tile.size) { return; }
     let x = i32(id.x);
     let y = i32(id.y);
+    let photo = blurred_photo(x, y);
+    let sigma = sqrt(max(tile.a * max(photo, vec4(0.0)) + tile.b, vec4(1e-6)));
+    let area = pixels(tile.size);
+    let at = id.y * tile.size.x + id.x;
+    let nudge = vec4(head[at], head[at + area], head[at + 2u * area], head[at + 3u * area]);
+    let p = colour_at(x, y) + COLOUR * (nudge * sigma * 4.0 * tile.balance);
+    for (var c = 0u; c < 4u; c++) {
+        rough[c * area + at] = p[c];
+    }
+}
+
+// The photo blurred by 1 4 6 4 1 at a pixel of the tile, from the colour image.
+fn blurred_photo(x: i32, y: i32) -> vec4<f32> {
     var blurred = vec4(0.0);
     for (var i = 0; i < 5; i++) {
         var across = vec4(0.0);
@@ -101,14 +116,29 @@ fn pilot(@builtin(global_invocation_id) id: vec3<u32>) {
         blurred += BLUR[i] * across;
     }
     // The blur and the colour transform commute, so the photo comes back after the blur.
-    let photo = blurred * COLOUR / tile.balance;
-    let sigma = sqrt(max(tile.a * max(photo, vec4(0.0)) + tile.b, vec4(1e-6)));
+    return blurred * COLOUR / tile.balance;
+}
+
+// For noise from the model: the variance of each colour channel, from a * blur(x) + b of each
+// photo channel times its white balance squared. The colour channels mix the photo's with
+// weights that are COLOUR's, so their variances mix with those weights squared. Runs before the
+// pyramid cuts `colour` into bands.
+@compute @workgroup_size(8, 8)
+fn variance_of(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= tile.size) { return; }
+    let photo = blurred_photo(i32(id.x), i32(id.y));
+    let v = (tile.a * max(photo, vec4(0.0)) + tile.b) * tile.balance * tile.balance;
+    let squared = mat4x4<f32>(
+        COLOUR[0] * COLOUR[0],
+        COLOUR[1] * COLOUR[1],
+        COLOUR[2] * COLOUR[2],
+        COLOUR[3] * COLOUR[3],
+    );
+    let mixed = squared * v;
     let area = pixels(tile.size);
     let at = id.y * tile.size.x + id.x;
-    let nudge = vec4(head[at], head[at + area], head[at + 2u * area], head[at + 3u * area]);
-    let p = colour_at(x, y) + COLOUR * (nudge * sigma * 4.0 * tile.balance);
     for (var c = 0u; c < 4u; c++) {
-        rough[c * area + at] = p[c];
+        variance[c * area + at] = mixed[c];
     }
 }
 

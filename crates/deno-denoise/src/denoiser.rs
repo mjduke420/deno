@@ -15,8 +15,8 @@ pub struct Noise {
 /// The network, on the card.
 pub struct Denoiser {
     layers: [Kernel; 4],
-    pyramid: [Kernel; 7],
-    tile: [Kernel; 4],
+    pyramid: [Kernel; 8],
+    tile: [Kernel; 5],
     weights: Weights,
     values: Buffer,
 }
@@ -45,6 +45,8 @@ struct LevelSettings {
     height: u32,
     win: u32,
     pad: u32,
+    /// For noise from the model, as `Weights::noise_gain` for this band.
+    gain: [f32; 16],
 }
 
 /// Mirrors `Tile` in tile.wgsl.
@@ -81,6 +83,7 @@ enum Step {
     Pair,
     Across,
     Wiener,
+    Known,
 }
 
 const LEAKY: u32 = 1;
@@ -101,6 +104,7 @@ enum Which {
     Layer(Layer),
     Step(Step),
     Pilot,
+    Variance,
 }
 
 /// The buffers and passes for one size of tile.
@@ -120,8 +124,16 @@ struct Wiener {
     colour: Vec<Buffer>,
     /// The coefficients of the pilot's band, one band at a time.
     coefficients: Buffer,
-    /// The squared differences from the pilot summed along rows of windows.
-    sums: Buffer,
+    /// Where the noise power comes from.
+    power: Power,
+}
+
+/// The noise power of the Wiener gains.
+enum Power {
+    /// Seen against the pilot: the squared differences from it summed along rows of windows.
+    Pilot { sums: Buffer },
+    /// From the noise model: the variance of the colour image at each level.
+    Model { variance: Vec<Buffer> },
 }
 
 /// A photo in packed Bayer: four channels R, G1, G2, B one after the other, `width` by
@@ -146,13 +158,14 @@ impl Denoiser {
             "pair",
             "across",
             "wiener",
+            "known",
         ];
         Ok(Self {
             layers: gpu.kernels(include_str!("layers.wgsl"), layers)?,
             pyramid: gpu.kernels(include_str!("pyramid.wgsl"), steps)?,
             tile: gpu.kernels(
                 include_str!("tile.wgsl"),
-                ["prepare", "blend", "divide", "pilot"],
+                ["prepare", "blend", "divide", "pilot", "variance_of"],
             )?,
             values: gpu.checked(|| gpu.upload("denoise weights", &weights.values))?,
             weights,
@@ -297,6 +310,7 @@ impl Denoiser {
             Which::Layer(layer) => &self.layers[layer as usize],
             Which::Step(step) => &self.pyramid[step as usize],
             Which::Pilot => &self.tile[3],
+            Which::Variance => &self.tile[4],
         };
         Pass {
             kernel,
@@ -477,12 +491,23 @@ impl Denoiser {
                 win: win as u32,
                 colour: (0..=levels).map(|k| make("pilot", PILOT, k)).collect(),
                 coefficients: gpu.numbers("pilot windows", GAINS * windows),
-                sums: gpu.numbers("noise sums", GAINS * windows),
+                power: match self.weights.noise_gain {
+                    None => Power::Pilot {
+                        sums: gpu.numbers("noise sums", GAINS * windows),
+                    },
+                    Some(_) => Power::Model {
+                        variance: (0..levels).map(|k| make("variance", 4, k)).collect(),
+                    },
+                },
             }),
         };
         let win = wiener.as_ref().map_or(0, |wiener| wiener.win);
         let level = |k: usize| {
             let (w, h) = at(k);
+            let gain = match &self.weights.noise_gain {
+                Some(gains) if k < gains.len() => gains[k],
+                _ => [0.0; 16],
+            };
             gpu.uniform(
                 "level",
                 &LevelSettings {
@@ -490,6 +515,7 @@ impl Denoiser {
                     height: h,
                     win,
                     pad: 0,
+                    gain,
                 },
             )
         };
@@ -527,6 +553,9 @@ impl Denoiser {
                 width,
                 height,
             });
+            if let Power::Model { variance } = &wiener.power {
+                self.variance(gpu, (width, height), tile, &colour[0], variance, passes);
+            }
         }
         // The pyramid of the colour image, and of the pilot's.
         let images = std::iter::once(&colour).chain(wiener.as_ref().map(|w| &w.colour));
@@ -583,23 +612,25 @@ impl Denoiser {
                         ],
                         (columns, rows * 4),
                     ));
-                    passes.push(step(
-                        Step::Across,
-                        k,
-                        vec![(1, &coefficients), (2, pilot), (3, &wiener.sums)],
-                        (columns, rows * GAINS as u32),
-                    ));
-                    passes.push(step(
-                        Step::Wiener,
-                        k,
-                        vec![
-                            (1, &wiener.sums),
-                            (2, pilot),
-                            (3, &coefficients),
-                            (5, &gains),
-                        ],
-                        (columns, rows * GAINS as u32),
-                    ));
+                    let all = (columns, rows * GAINS as u32);
+                    match &wiener.power {
+                        Power::Pilot { sums } => {
+                            let across = vec![(1, &coefficients), (2, pilot), (3, sums)];
+                            passes.push(step(Step::Across, k, across, all));
+                            let shrink =
+                                vec![(1, sums), (2, pilot), (3, &coefficients), (5, &gains)];
+                            passes.push(step(Step::Wiener, k, shrink, all));
+                        }
+                        Power::Model { variance } => {
+                            let shrink = vec![
+                                (1, &variance[k]),
+                                (2, pilot),
+                                (3, &coefficients),
+                                (5, &gains),
+                            ];
+                            passes.push(step(Step::Known, k, shrink, all));
+                        }
+                    }
                 }
             }
             passes.push(step(
@@ -610,6 +641,44 @@ impl Denoiser {
             ));
         }
         colour[0].clone()
+    }
+
+    /// For noise from the model: the variance of the colour image `colour`, before the pyramid
+    /// cuts it into bands, to `variance[0]`, and averaged over squares of 2 to the k for each
+    /// coarser level k.
+    fn variance(
+        &self,
+        gpu: &Gpu,
+        (width, height): (u32, u32),
+        tile: &Buffer,
+        colour: &Buffer,
+        variance: &[Buffer],
+        passes: &mut Vec<Planned>,
+    ) {
+        passes.push(Planned {
+            kernel: Which::Variance,
+            buffers: vec![
+                (0, tile.clone()),
+                (3, colour.clone()),
+                (8, variance[0].clone()),
+            ],
+            width,
+            height,
+        });
+        let settings = LayerSettings {
+            outputs: 4,
+            ..Default::default()
+        };
+        for k in 1..variance.len() {
+            passes.push(self.layer(
+                gpu,
+                (Layer::Pool, &variance[k]),
+                (width >> k, height >> k),
+                (&variance[k - 1], None),
+                "",
+                settings,
+            ));
+        }
     }
 
     /// A layer of the U-Net at `size`, reading `inputs` and writing `result`.

@@ -57,6 +57,14 @@ BGPP is the same up to the U-Net. Then:
 Its heads start at zero, so an untrained BGPP all but gives back the photo (the Wiener gains stop
 just short of 1).
 
+A BGPP weights file may also say `"noise": "model"`. Then `v` does not come from the pilot but
+from the noise model: the variance `(a * blur(x) + b) * wb^2` of each channel, carried through
+the colour transform (its weights squared), averaged over squares of 2 to the k for band k and
+over each 4x4 window, times `noise_gain[k][j]`, the power of DCT coefficient j of band k for unit
+noise. That tensor (levels by 16) is then in the file too. Without the key, nothing changes. The
+lab's `bgpp6_known` exports such a file; `known_noise_matches_pytorch` checks it (largest
+difference 0.065 DN at a corner, 0.003 DN 16 pixels in, mean 0.0006 DN).
+
 On the card the coefficients of one band at a time go to a buffer for the photo and one for the
 pilot, and `v` is a sum along the rows and then down the columns, so no more than three such
 buffers are ever held.

@@ -24,6 +24,12 @@ static BGP: LazyLock<Denoiser> =
 static BGPP: LazyLock<Denoiser> =
     LazyLock::new(|| Denoiser::new(&CARD.0, include_bytes!("../tests/data/bgpp.weights")).unwrap());
 
+/// BGPP whose Wiener gains take the noise power from the noise model (`"noise": "model"`),
+/// briefly trained (the lab's `bgpp6_known`, 6 levels).
+static KNOWN: LazyLock<Denoiser> = LazyLock::new(|| {
+    Denoiser::new(&CARD.0, include_bytes!("../tests/data/known.weights")).unwrap()
+});
+
 /// What the exporter wrote: a made up noisy image and what PyTorch made of it.
 struct Reference {
     width: usize,
@@ -144,26 +150,34 @@ fn the_shipped_network_matches_pytorch() {
     // are never the network's.
     assert!(difference < 0.2, "{difference}");
     // Away from the corners it must still match closely (0.0034 DN 16 pixels in).
+    let (inside, _) = inside(&CARD.1, bytes, 8);
+    assert!(inside < 0.02, "{inside}");
+}
+
+/// The largest and the mean difference from PyTorch on the whole image, `margin` pixels in from
+/// its edges.
+fn inside(denoiser: &Denoiser, bytes: &[u8], margin: usize) -> (f32, f32) {
     let reference = reference(bytes);
     let photo = Packed {
         values: &reference.input,
         width: reference.width,
         height: reference.height,
     };
-    let output = CARD
-        .1
+    let output = denoiser
         .denoise_with(&CARD.0, photo, reference.noise, reference.balance, WHOLE)
         .unwrap();
     let (w, h) = (reference.width, reference.height);
-    let inside = (0..output.len())
+    let differences: Vec<f32> = (0..output.len())
         .filter(|n| {
             let (x, y) = (n % w, n / w % h);
-            (8..w - 8).contains(&x) && (8..h - 8).contains(&y)
+            (margin..w - margin).contains(&x) && (margin..h - margin).contains(&y)
         })
         .map(|n| (output[n] - reference.output[n]).abs())
-        .fold(0.0, f32::max);
-    println!("8 pixels in: {inside} DN");
-    assert!(inside < 0.02, "{inside}");
+        .collect();
+    let largest = differences.iter().copied().fold(0.0, f32::max);
+    let mean = differences.iter().sum::<f32>() / differences.len() as f32;
+    println!("{margin} pixels in: largest {largest} DN, mean {mean} DN");
+    (largest, mean)
 }
 
 #[test]
@@ -171,6 +185,20 @@ fn bgpp_matches_pytorch() {
     let (difference, change) = against(&BGPP, include_bytes!("../tests/data/bgpp_reference.bin"));
     assert!(change > 50.0);
     assert!(difference < 0.05, "{difference}");
+}
+
+/// Noise power from the noise model. 6 levels on a 192 x 128 image, so the corners may be off
+/// by about 0.1 DN, as for the shipped network.
+#[test]
+fn known_noise_matches_pytorch() {
+    let bytes = include_bytes!("../tests/data/known_reference.bin");
+    let (difference, change) = against(&KNOWN, bytes);
+    assert!(change > 50.0);
+    assert!(difference < 0.2, "{difference}");
+    let (largest, mean) = inside(&KNOWN, bytes, 0);
+    assert!(largest < 0.2 && mean < 0.002, "{largest} {mean}");
+    let (largest, _) = inside(&KNOWN, bytes, 16);
+    assert!(largest < 0.02, "{largest}");
 }
 
 #[test]

@@ -8,6 +8,10 @@
 //!
 //! `model` says which network it is: "bgp", or "bgpp", which also has a pilot head and gives
 //! `win`, the side of the window that measures the noise against the pilot.
+//!
+//! A "bgpp" file may also say `"noise": "model"`: then the Wiener gains take their noise power
+//! from the noise model `a`, `b` instead of from the pilot, and the file has one more tensor,
+//! `noise_gain`, levels by 16: the noise power of each band's DCT coefficients for unit noise.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +26,8 @@ pub const GAINS: usize = 64;
 pub const INPUTS: usize = 5;
 /// Channels of the pilot: the four colours of the photo.
 pub const PILOT: usize = 4;
+/// The tensor of a file with `"noise": "model"`.
+const NOISE_GAIN: &str = "noise_gain";
 /// The largest noise window a file may ask for.
 const WIDEST: usize = 31;
 
@@ -35,6 +41,7 @@ struct Header {
     slope: f32,
     tensors: BTreeMap<String, Tensor>,
     win: Option<usize>,
+    noise: Option<String>,
 }
 
 /// Which network a file holds.
@@ -65,6 +72,9 @@ pub struct Weights {
     pub widths: Vec<usize>,
     /// Of the leaky ReLU.
     pub slope: f32,
+    /// For a file with `"noise": "model"`: for each band, the noise power of each of its 16
+    /// DCT coefficients when the noise is 1 everywhere.
+    pub noise_gain: Option<Vec<[f32; 16]>>,
     /// Every tensor, one after the other.
     pub values: Vec<f32>,
     offsets: BTreeMap<String, usize>,
@@ -121,7 +131,11 @@ impl Weights {
         if !header.slope.is_finite() {
             return Err(bad("the slope is not a number"));
         }
-        let expected = expected_tensors(model, header.levels, widths);
+        let known = known(&header, model)?;
+        let mut expected = expected_tensors(model, header.levels, widths);
+        if known {
+            expected.push((NOISE_GAIN.into(), vec![header.levels, 16]));
+        }
         let mut offsets = BTreeMap::new();
         let mut used = 0;
         for (name, shape) in &expected {
@@ -158,11 +172,17 @@ impl Weights {
         if values.iter().any(|value| !value.is_finite()) {
             return Err(bad("some weights are not numbers"));
         }
+        let noise_gain = offsets.get(NOISE_GAIN).map(|&start| {
+            let gains = &values[start..start + 16 * header.levels];
+            let rows = gains.as_chunks::<16>().0;
+            rows.to_vec()
+        });
         Ok(Self {
             model,
             levels: header.levels,
             widths: header.widths,
             slope: header.slope,
+            noise_gain,
             values,
             offsets,
         })
@@ -195,7 +215,20 @@ fn model(header: &Header) -> Result<Model, Error> {
     }
 }
 
-/// Every tensor the network has, with its shape.
+/// Whether the header asks for the noise power from the noise model.
+fn known(header: &Header, model: Model) -> Result<bool, Error> {
+    match (header.noise.as_deref(), model) {
+        (None, _) => Ok(false),
+        (Some("model"), Model::Bgpp { .. }) => Ok(true),
+        (Some("model"), Model::Bgp) => Err(bad("only a \"bgpp\" file can give noise")),
+        (Some(other), _) => Err(bad(format!(
+            "noise \"{other}\" is not known, only \"model\""
+        ))),
+    }
+}
+
+/// Every tensor the network has, with its shape. A file with `"noise": "model"` also has
+/// `noise_gain`.
 pub fn expected_tensors(
     model: Model,
     levels: usize,
@@ -387,6 +420,75 @@ mod tests {
         assert!(error(&bgpp(Some(33))).contains("win 33"));
         // A bgp file called bgpp lacks the pilot head.
         assert!(error(&bgpp(Some(9))).contains("pilot_head.weight is missing"));
+    }
+
+    /// A small BGPP file with its header changed by `edit` and `extra` floats added at the end.
+    fn bgpp_with(edit: impl Fn(&mut serde_json::Value, usize), extra: &[f32]) -> Vec<u8> {
+        let bytes = encode_model(Model::Bgpp { win: 5 }, 3, &[4, 8], |_, _| 0.5);
+        let length = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let mut header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + length]).unwrap();
+        let end = (bytes.len() - 8 - length) / 4;
+        edit(&mut header, end);
+        let text = serde_json::to_vec(&header).unwrap();
+        let mut out = MAGIC.to_vec();
+        out.extend((text.len() as u32).to_le_bytes());
+        out.extend(text);
+        out.extend(&bytes[8 + length..]);
+        out.extend(extra.iter().flat_map(|value| value.to_le_bytes()));
+        out
+    }
+
+    /// `noise` in the header, if any, and a `noise_gain` tensor of `shape`, if any.
+    fn noise_file(noise: Option<&str>, shape: Option<&[usize]>) -> Vec<u8> {
+        let count = shape.map_or(0, |shape| shape.iter().product());
+        let extra: Vec<f32> = (0..count).map(|n| n as f32).collect();
+        bgpp_with(
+            |header, end| {
+                if let Some(noise) = noise {
+                    header["noise"] = noise.into();
+                }
+                if let Some(shape) = shape {
+                    header["tensors"]["noise_gain"] = serde_json::json!({
+                        "offset": end, "shape": shape
+                    });
+                }
+            },
+            &extra,
+        )
+    }
+
+    #[test]
+    fn the_noise_can_come_from_the_model() {
+        let weights = Weights::parse(&noise_file(Some("model"), Some(&[3, 16]))).unwrap();
+        let gains = weights.noise_gain.unwrap();
+        assert_eq!(gains.len(), 3);
+        assert_eq!(gains[0][0], 0.0);
+        assert_eq!(gains[2][15], 47.0);
+        // Without the key, as before.
+        let plain = Weights::parse(&noise_file(None, None)).unwrap();
+        assert!(plain.noise_gain.is_none());
+        assert!(Weights::parse(&small()).unwrap().noise_gain.is_none());
+        let known = Weights::parse(include_bytes!("../tests/data/known.weights")).unwrap();
+        assert_eq!(known.model, Model::Bgpp { win: 9 });
+        assert_eq!(known.noise_gain.unwrap().len(), known.levels);
+    }
+
+    #[test]
+    fn the_noise_key_and_its_tensor_go_together() {
+        let missing = noise_file(Some("model"), None);
+        assert!(error(&missing).contains("noise_gain is missing"));
+        let shape = noise_file(Some("model"), Some(&[2, 16]));
+        assert!(error(&shape).contains("noise_gain has shape [2, 16]"));
+        let flat = noise_file(Some("model"), Some(&[48]));
+        assert!(error(&flat).contains("noise_gain has shape [48]"));
+        let without = noise_file(None, Some(&[3, 16]));
+        assert!(error(&without).contains("noise_gain is not part"));
+        let other = noise_file(Some("pilot"), Some(&[3, 16]));
+        assert!(error(&other).contains("noise \"pilot\" is not known"));
+        let number = bgpp_with(|header, _| header["noise"] = 1.into(), &[]);
+        assert!(error(&number).contains("header is not valid"));
+        let bgp = edited(|h| h["noise"] = "model".into());
+        assert!(error(&bgp).contains("only a \"bgpp\" file"));
     }
 
     #[test]
