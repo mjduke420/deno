@@ -11,8 +11,9 @@ There are two versions in this repo.
 - **Python version** (`main.py`, `core/`, `ui/`): the one you can use today. It has the window, the
   library, culling, develop with AI denoise, camera import and batch export. It gets no new features.
 - **Rust version** (`crates/`, plan in `docs/plans/rust-rewrite.md`): reads CR2 and CR3 files, renders
-  them with every develop slider, and exports JPEGs from the command line. Its window opens one photo with
-  the Basic sliders, and does not save edits yet. No library, AI denoise or camera import yet.
+  them with every develop slider, and exports JPEGs from the command line. Its window has the
+  library (folders, filters, ratings, flags, labels) and opens a photo with the Basic sliders, but
+  does not save edits yet. No deleting, AI denoise or camera import yet.
 
 Only CR3 files from a Canon EOS R8 have been tested so far.
 
@@ -173,13 +174,16 @@ The rewrite lives in `crates/`; the plan and its state are in `docs/plans/rust-r
 ```bash
 cargo test --workspace                                # quick tests
 cargo test --release --workspace -- --include-ignored # also against the Python version and the real catalog
-cargo run --release -p deno-app -- photo.CR3          # the window, one photo at a time
+cargo run --release -p deno-app                       # the window; add a photo to open it at once
 cargo run --release -p deno-cli -- info photo.CR3
 cargo run --release -p deno-cli -- export photo.CR3 out.jpg [--settings-from lightroom.jpg] [--quality 95]
 ```
 
 The second needs the recorded references: see `tests/reference/README.md`. `--settings-from`
 takes a Lightroom JPEG or `.xmp` sidecar.
+
+The window uses the Python version's catalog and thumbnails in `~/RawDenoise`. Before it first opens
+the catalog it copies it to `catalog-before-rust.db` in the same folder.
 
 ## Tests
 

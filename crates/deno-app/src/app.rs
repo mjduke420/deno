@@ -1,33 +1,49 @@
-//! The window: the photo, the panels beside it and the line below.
+//! The window: the library, or one photo with the panels beside it, and the line below.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use deno_core::catalog::Catalog;
 use deno_core::formats::is_photo;
 use deno_core::settings::EditState;
 use deno_export::lens_of;
 use deno_gpu::Gpu;
 use deno_raw::{Demosaicer, Metadata};
 use eframe::egui::{
-    self, Align, CentralPanel, Color32, ColorImage, Context, CursorIcon, Layout, Panel, Rect,
-    RichText, ScrollArea, Sense, Ui, ViewportCommand, pos2, vec2,
+    self, Align, CentralPanel, Color32, ColorImage, Context, CursorIcon, Key, Layout, Modifiers,
+    Panel, Rect, RichText, ScrollArea, Sense, Ui, ViewportCommand, pos2, vec2,
 };
 
+use crate::library::Library;
 use crate::loading::{self, News};
 use crate::panels::basic;
 use crate::photo_view::{Frame, PhotoView, render_size};
 use crate::preview::Preview;
-use crate::timings::Timings;
+use crate::timings::{Scrolling, Timings};
 use crate::{Options, theme};
 
 const PANEL_WIDTH: f32 = 320.0;
 /// How much the photo grows per point scrolled: a quarter for a notch of a mouse wheel.
 const SCROLL_ZOOM: f32 = 0.0056;
+/// So that holding an arrow key doesn't open every photo passed.
+const SETTLE: Duration = Duration::from_millis(180);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Library,
+    Develop,
+}
 
 pub struct App {
+    page: Page,
+    library: Library,
+    /// The open photo, or the one on its way, if it is in the catalog.
+    current: Option<i64>,
+    /// To be opened once the arrow keys rest.
+    next: Option<(i64, Instant)>,
     gpu: Arc<Gpu>,
     demosaicer: Arc<Demosaicer>,
     preview: Preview,
@@ -38,6 +54,7 @@ pub struct App {
     view: PhotoView,
     last_canvas: Rect,
     timings: Option<Timings>,
+    scrolling: Option<Scrolling>,
     screenshot: Option<PathBuf>,
     start_zoomed: bool,
 }
@@ -68,7 +85,20 @@ impl App {
             window.queue.clone(),
             window.adapter.get_info().name,
         ));
+        let folder = match options.library {
+            Some(folder) => folder,
+            None => std::env::home_dir()
+                .ok_or("no home folder")?
+                .join("RawDenoise"),
+        };
+        let catalog = Arc::new(Catalog::open_library(&folder)?);
+        let library = Library::new(catalog, folder.join("thumbs"), &context.egui_ctx);
+        let has_photo = options.photo.is_some();
         let mut app = Self {
+            page: Page::Library,
+            library,
+            current: None,
+            next: None,
             demosaicer: Arc::new(Demosaicer::new(&gpu)?),
             preview: Preview::new(gpu.clone(), window)?,
             gpu,
@@ -78,7 +108,8 @@ impl App {
             edits: EditState::default(),
             view: PhotoView::default(),
             last_canvas: Rect::ZERO,
-            timings: options.timings.then(Timings::new),
+            timings: (options.timings && has_photo).then(Timings::new),
+            scrolling: (options.timings && !has_photo).then(Scrolling::new),
             screenshot: options.screenshot,
             start_zoomed: options.zoom,
         };
@@ -94,6 +125,14 @@ impl App {
             return;
         }
         self.message = None;
+        self.next = None;
+        self.page = Page::Develop;
+        let stored = path.canonicalize().ok();
+        let stored = stored.and_then(|path| self.library.stored(&path));
+        self.current = stored.map(|photo| photo.id);
+        if let Some(id) = self.current {
+            self.library.show_photo(id);
+        }
         let news = loading::open(
             path.clone(),
             self.gpu.clone(),
@@ -101,6 +140,128 @@ impl App {
             window.clone(),
         );
         self.loading = Some((path, news));
+    }
+
+    fn open_by_id(&mut self, id: i64, window: &Context) {
+        if self.current == Some(id) && (self.photo.is_some() || self.loading.is_some()) {
+            self.next = None;
+            self.go_to(Page::Develop);
+        } else if let Some(photo) = self.library.photo(id) {
+            self.open(PathBuf::from(&photo.path), window);
+        }
+    }
+
+    fn go_to(&mut self, page: Page) {
+        self.page = page;
+        if let Some(id) = self.current {
+            self.library.show_photo(id);
+        }
+    }
+
+    fn keys(&mut self, context: &Context) {
+        if context.text_edit_focused() {
+            return;
+        }
+        let (library, develop, folder) = context.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::NONE, Key::G),
+                input.consume_key(Modifiers::NONE, Key::D),
+                input.consume_key(Modifiers::COMMAND, Key::O),
+            )
+        });
+        if library && self.page != Page::Library {
+            self.go_to(Page::Library);
+        }
+        if develop && self.page != Page::Develop {
+            self.develop_selected(context);
+        }
+        if folder {
+            self.library.ask_for_folder(context);
+        }
+    }
+
+    /// The photo selected in the library, or else the one that was open.
+    fn develop_selected(&mut self, window: &Context) {
+        match self.library.selection.current() {
+            Some(id) => self.open_by_id(id, window),
+            None => self.go_to(Page::Develop),
+        }
+    }
+
+    fn pages(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            for (page, name, key) in [
+                (Page::Library, "Library", "G"),
+                (Page::Develop, "Develop", "D"),
+            ] {
+                let tab = ui.selectable_label(self.page == page, name);
+                if tab.on_hover_text(format!("Key {key}")).clicked() && self.page != page {
+                    match page {
+                        Page::Library => self.go_to(page),
+                        Page::Develop => self.develop_selected(ui.ctx()),
+                    }
+                }
+            }
+        });
+    }
+
+    fn library_page(&mut self, ui: &mut Ui) {
+        if let Some(scrolling) = &mut self.scrolling
+            && (self.library.scroll.is_some() || self.library.thumbs.is_idle())
+        {
+            let height = self.library.grid_height(ui.ctx().content_rect().width());
+            match scrolling.next() {
+                Some(share) => self.library.scroll = Some(share * height),
+                None => {
+                    if let Some(scrolling) = self.scrolling.take() {
+                        print!("{}", scrolling.report(&self.library.count(), height));
+                    }
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+        if self.scrolling.is_some() {
+            ui.ctx().request_repaint();
+        }
+        if let Some(id) = self.library.show(ui) {
+            self.open_by_id(id, &ui.ctx().clone());
+        }
+    }
+
+    fn develop_page(&mut self, ui: &mut Ui) {
+        let window = ui.ctx().clone();
+        let strip = egui::Frame::new().fill(theme::PANEL);
+        let clicked = Panel::bottom("filmstrip")
+            .exact_size(Library::STRIP_HEIGHT)
+            .resizable(false)
+            .frame(strip)
+            .show(ui, |ui| self.library.strip(ui, self.current))
+            .inner;
+        if let Some(id) = clicked {
+            self.open_by_id(id, &window);
+        }
+        if let Some(id) = self.library.strip_keys(&window, self.current) {
+            self.next = Some((id, Instant::now() + SETTLE));
+        }
+        if let Some((id, when)) = self.next {
+            match when.checked_duration_since(Instant::now()) {
+                Some(wait) if !wait.is_zero() => window.request_repaint_after(wait),
+                _ => self.open_by_id(id, &window),
+            }
+        }
+        let side = egui::Frame::new().fill(theme::PANEL).inner_margin(10.0);
+        Panel::right("develop")
+            .exact_size(PANEL_WIDTH)
+            .resizable(false)
+            .frame(side)
+            .show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.add_enabled_ui(self.photo.is_some(), |ui| {
+                        basic::show(ui, &mut self.edits.tone);
+                    });
+                });
+            });
+        CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
     }
 
     fn receive(&mut self) {
@@ -140,7 +301,7 @@ impl App {
             let text = if self.loading.is_some() {
                 "Opening..."
             } else {
-                "Drop a CR2 or CR3 file here"
+                "Choose a photo in the Library, or drop a CR2 or CR3 file here"
             };
             let font = egui::FontId::proportional(16.0);
             let middle = egui::Align2::CENTER_CENTER;
@@ -214,6 +375,16 @@ impl App {
 
     fn status(&self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
+            if self.page == Page::Library {
+                ui.label(self.library.count());
+                if let Some(text) = &self.library.message {
+                    ui.label(RichText::new(text).color(theme::TEXT_DIM));
+                }
+                if let Some(text) = &self.message {
+                    ui.colored_label(theme::WARNING, text);
+                }
+                return;
+            }
             if let Some(photo) = &self.photo {
                 ui.label(file_name(&photo.path));
                 ui.label(RichText::new(shot(&photo.metadata)).color(theme::TEXT_DIM));
@@ -278,8 +449,15 @@ impl eframe::App for App {
             first.map(|file| file.path().to_path_buf())
         });
         if let Some(path) = dropped {
-            self.open(path, context);
+            if path.is_dir() {
+                self.go_to(Page::Library);
+                self.library.add_folder(path, context);
+            } else {
+                self.open(path, context);
+            }
         }
+        self.library.receive(context);
+        self.keys(context);
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -291,19 +469,24 @@ impl eframe::App for App {
             .resizable(false)
             .frame(bar)
             .show(ui, |ui| self.status(ui));
-        let side = egui::Frame::new().fill(theme::PANEL).inner_margin(10.0);
-        Panel::right("develop")
-            .exact_size(PANEL_WIDTH)
+        let tabs = egui::Frame::new()
+            .fill(theme::PANEL)
+            .inner_margin(vec2(10.0, 0.0));
+        Panel::top("pages")
+            .exact_size(32.0)
             .resizable(false)
-            .frame(side)
-            .show(ui, |ui| {
-                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    ui.add_enabled_ui(self.photo.is_some(), |ui| {
-                        basic::show(ui, &mut self.edits.tone);
-                    });
-                });
-            });
-        CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
+            .frame(tabs)
+            .show(ui, |ui| self.pages(ui));
+        let pixels = Library::thumbnail_pixels(ui.pixels_per_point());
+        self.library.thumbs.begin(ui.ctx(), pixels);
+        match self.page {
+            Page::Library => self.library_page(ui),
+            Page::Develop => self.develop_page(ui),
+        }
+        self.library.thumbs.end();
+        if self.page == Page::Library && self.library.thumbs.is_idle() && !self.library.is_busy() {
+            self.photograph_the_window(ui.ctx());
+        }
     }
 }
 

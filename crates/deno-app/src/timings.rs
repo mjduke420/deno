@@ -1,4 +1,5 @@
-//! `--timings`: moves every Basic slider and measures what each move costs.
+//! `--timings`: moves every Basic slider, or scrolls through the library, and measures what each
+//! move costs.
 
 use std::time::Instant;
 
@@ -97,5 +98,46 @@ impl Timings {
             }
         }
         text
+    }
+}
+
+const SCROLL_FRAMES: usize = 900;
+
+/// The whole library from top to bottom, faster than anyone can look at it.
+pub struct Scrolling {
+    step: usize,
+    last_frame: Option<Instant>,
+    frames: Vec<f64>,
+}
+
+impl Scrolling {
+    pub fn new() -> Self {
+        Self {
+            step: 0,
+            last_frame: None,
+            frames: Vec::new(),
+        }
+    }
+
+    /// How far down to be next, as a share of the whole, or None when at the end.
+    pub fn next(&mut self) -> Option<f32> {
+        let now = Instant::now();
+        if let Some(last) = self.last_frame.replace(now) {
+            self.frames.push((now - last).as_secs_f64() * 1000.0);
+        }
+        self.step += 1;
+        (self.step <= SCROLL_FRAMES).then(|| self.step as f32 / SCROLL_FRAMES as f32)
+    }
+
+    pub fn report(mut self, photos: &str, height: f32) -> String {
+        self.frames.sort_by(f64::total_cmp);
+        let at = |share: f64| self.frames[((self.frames.len() - 1) as f64 * share) as usize];
+        format!(
+            "scrolled past {photos}, {:.0} points a frame\n  whole frame  typical {:.1} ms, 99 of 100 under {:.1} ms, slowest {:.1} ms\n",
+            height / SCROLL_FRAMES as f32,
+            at(0.5),
+            at(0.99),
+            at(1.0)
+        )
     }
 }

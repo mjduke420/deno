@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use rawler::analyze::FormatDump;
 use rawler::decoders::{Decoder, FormatHint, RawDecodeParams};
+use rawler::exif::Exif;
 use rawler::formats::tiff::reader::TiffReader;
 use rawler::formats::tiff::{Rational, Value};
 use rawler::imgop::xyz::Illuminant;
@@ -158,8 +159,35 @@ fn decode(source: &RawSource) -> Result<RawPhoto, String> {
     let to_srgb = published_matrix(&raw)
         .ok_or_else(|| format!("no colour matrix for {}", raw.clean_model))?;
 
+    Ok(RawPhoto {
+        turn: turn_from(exif.orientation),
+        metadata: Metadata {
+            white_balance: balance.map(f64::from),
+            ..metadata_from(&raw, exif, decoder.as_ref())
+        },
+        bayer: Bayer {
+            width,
+            height,
+            pattern: [0, 1].map(|y| [0, 1].map(|x| filter.cfa.color_at(top + y, left + x).min(2))),
+            values,
+        },
+        to_prophoto: camera_to_prophoto(&to_srgb),
+    })
+}
+
+pub(crate) fn turn_from(orientation: Option<u16>) -> Turn {
+    match orientation {
+        Some(3) => Turn::Half,
+        Some(6) => Turn::Right,
+        Some(8) => Turn::Left,
+        _ => Turn::None,
+    }
+}
+
+/// Everything but the white balance.
+pub(crate) fn metadata_from(raw: &rawler::RawImage, exif: Exif, decoder: &dyn Decoder) -> Metadata {
     let lens_model = if decoder.format_hint() == FormatHint::CR3 {
-        lens_as_written(decoder.as_ref())
+        lens_as_written(decoder)
     } else {
         exif.lens_model
     }
@@ -174,32 +202,17 @@ fn decode(source: &RawSource) -> Result<RawPhoto, String> {
         None | Some(0 | u16::MAX) => exif.recommended_exposure_index.or(exif.iso_speed),
         Some(iso) => Some(iso.into()),
     };
-    Ok(RawPhoto {
-        metadata: Metadata {
-            camera_make: raw.clean_make.clone(),
-            camera_model: raw.clean_model.clone(),
-            lens_model,
-            iso: iso.map(f64::from),
-            white_balance: balance.map(f64::from),
-            aperture: number(exif.fnumber),
-            shutter_speed: number(exif.exposure_time),
-            focal_length_mm: number(exif.focal_length),
-            captured_at: exif.date_time_original,
-        },
-        turn: match exif.orientation {
-            Some(3) => Turn::Half,
-            Some(6) => Turn::Right,
-            Some(8) => Turn::Left,
-            _ => Turn::None,
-        },
-        bayer: Bayer {
-            width,
-            height,
-            pattern: [0, 1].map(|y| [0, 1].map(|x| filter.cfa.color_at(top + y, left + x).min(2))),
-            values,
-        },
-        to_prophoto: camera_to_prophoto(&to_srgb),
-    })
+    Metadata {
+        camera_make: raw.clean_make.clone(),
+        camera_model: raw.clean_model.clone(),
+        lens_model,
+        iso: iso.map(f64::from),
+        white_balance: [1.0; 3],
+        aperture: number(exif.fnumber),
+        shutter_speed: number(exif.exposure_time),
+        focal_length_mm: number(exif.focal_length),
+        captured_at: exif.date_time_original,
+    }
 }
 
 /// The lens as the camera spells it, "RF50mm F1.8 STM", which is how the catalog and the lens

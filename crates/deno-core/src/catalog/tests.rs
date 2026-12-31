@@ -220,6 +220,26 @@ fn presets_are_replaced_by_name_and_leave_denoise_out() {
 }
 
 #[test]
+fn the_first_opening_keeps_a_copy_and_later_ones_leave_it_alone() {
+    let folder = tempfile::tempdir().unwrap();
+    let rated = |catalog: &Catalog| catalog.photos(&PhotoFilter::default()).unwrap()[0].rating;
+    {
+        let catalog = Catalog::open(&folder.path().join("catalog.db")).unwrap();
+        let shoot = catalog.add_folder(Path::new("/library/shoot")).unwrap();
+        let id = add(&catalog, shoot, "/library/shoot/a.CR3");
+        catalog.set_rating(&[id], 2).unwrap();
+    }
+    for rating in [3, 4] {
+        let catalog = Catalog::open_library(folder.path()).unwrap();
+        let id = catalog.photos(&PhotoFilter::default()).unwrap()[0].id;
+        catalog.set_rating(&[id], rating).unwrap();
+        assert_eq!((rated(&catalog), catalog.count().unwrap()), (rating, 1));
+    }
+    let backup = Catalog::open(&folder.path().join(BACKUP)).unwrap();
+    assert_eq!(rated(&backup), 2);
+}
+
+#[test]
 fn everything_survives_reopening() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("new/catalog.db");

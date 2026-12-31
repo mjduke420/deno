@@ -1,16 +1,23 @@
 //! deno's window.
 //!
-//!     deno-app [photo.CR3] [--timings] [--screenshot out.png]
+//!     deno-app [photo.CR3] [--library folder] [--timings] [--screenshot out.png]
 
 mod app;
+mod folders;
+mod grid;
+mod library;
 mod loading;
+mod marks;
 mod photo_view;
 mod preview;
+mod reading;
+mod selection;
 mod slider;
 mod panels {
     pub mod basic;
 }
 mod theme;
+mod thumbs;
 mod timings;
 
 use std::path::PathBuf;
@@ -22,13 +29,16 @@ use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCr
 
 const USAGE: &str = "\
 deno-app [photo] [options]
-  --timings            move every Basic slider, print how long each move takes, and close
-  --screenshot <png>   save a picture of the window once the photo is up, and close
+  --library <folder>   where the catalog and thumbnails are, instead of ~/RawDenoise
+  --timings            move every Basic slider, or without a photo scroll through the library,
+                       print how long each move takes, and close
+  --screenshot <png>   save a picture of the window once everything is up, and close
   --zoom               with --screenshot: at 100% instead of the whole photo";
 
 #[derive(Default)]
 pub struct Options {
     photo: Option<PathBuf>,
+    library: Option<PathBuf>,
     timings: bool,
     screenshot: Option<PathBuf>,
     zoom: bool,
@@ -39,17 +49,18 @@ impl Options {
         let mut options = Self::default();
         let mut arguments = arguments.into_iter();
         while let Some(argument) = arguments.next() {
+            let mut value = || arguments.next().filter(|value| !value.starts_with("--"));
             match argument.as_str() {
                 "--timings" => options.timings = true,
                 "--zoom" => options.zoom = true,
-                "--screenshot" => options.screenshot = Some(arguments.next()?.into()),
+                "--library" => options.library = Some(value()?.into()),
+                "--screenshot" => options.screenshot = Some(value()?.into()),
                 flag if flag.starts_with("--") => return None,
                 path if options.photo.is_none() => options.photo = Some(path.into()),
                 _ => return None,
             }
         }
-        let needs_photo = options.timings || options.screenshot.is_some();
-        (options.photo.is_some() || !needs_photo).then_some(options)
+        Some(options)
     }
 }
 
@@ -122,7 +133,13 @@ mod tests {
         assert_eq!(options.photo, Some("a.CR3".into()));
         assert_eq!(options.screenshot, Some("out.png".into()));
         assert!(options.zoom && !options.timings);
-        for wrong in ["a.CR3 b.CR3", "--what", "a.CR3 --screenshot", "--timings"] {
+        for wrong in [
+            "a.CR3 b.CR3",
+            "--what",
+            "a.CR3 --screenshot",
+            "--library",
+            "--library --timings",
+        ] {
             assert!(parse(wrong).is_none(), "{wrong}");
         }
     }

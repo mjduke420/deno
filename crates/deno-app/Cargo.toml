@@ -13,8 +13,11 @@ deno-export.workspace = true
 deno-gpu.workspace = true
 deno-raw.workspace = true
 eframe = "0.38"
+jpeg-encoder = "0.7"
 png = "0.18"
+rfd = "0.18"
 wgpu.workspace = true
 
 [dev-dependencies]
-egui_kittest = "0.38"
+egui_kittest = { version = "0.38", features = ["wgpu"] }
+tempfile.workspace = true

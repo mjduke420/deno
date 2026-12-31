@@ -9,6 +9,7 @@ description = "Reads RAW files into linear pixels"
 bytemuck.workspace = true
 deno-gpu.workspace = true
 rayon.workspace = true
+zune-jpeg = "0.5"
 # Exact, because its API and the numbers it reports change between releases.
 rawler = "=0.8.0"
 thiserror.workspace = true

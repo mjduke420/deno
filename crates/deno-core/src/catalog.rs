@@ -16,6 +16,8 @@ use crate::settings::{ENGINE_CURRENT, EditState};
 
 pub const SCHEMA_VERSION: i64 = 2;
 pub const MAX_RATING: u8 = 5;
+/// The copy made before the Rust version first opens a catalog.
+pub const BACKUP: &str = "catalog-before-rust.db";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -202,6 +204,31 @@ impl Catalog {
         Self::prepare(connection)
     }
 
+    /// Open the catalog in deno's own folder. The first time, before anything can be written, it is
+    /// copied to `BACKUP` beside it, as it was when only the Python version had used it.
+    pub fn open_library(folder: &Path) -> Result<Self> {
+        let path = folder.join("catalog.db");
+        let backup = folder.join(BACKUP);
+        if path.exists() && !backup.exists() {
+            let unfinished = folder.join(format!("{BACKUP}.partial"));
+            let failed = |source| Error::File {
+                path: unfinished.clone(),
+                source,
+            };
+            if unfinished.exists() {
+                std::fs::remove_file(&unfinished).map_err(failed)?;
+            }
+            let text = unfinished
+                .to_str()
+                .ok_or_else(|| Error::PathNotText(unfinished.clone()))?;
+            let source = Connection::open(&path)?;
+            source.busy_timeout(std::time::Duration::from_secs(5))?;
+            source.execute("VACUUM INTO ?1", [text])?;
+            std::fs::rename(&unfinished, &backup).map_err(failed)?;
+        }
+        Self::open(&path)
+    }
+
     /// A catalog that is gone when dropped, for tests.
     pub fn in_memory() -> Result<Self> {
         Self::prepare(Connection::open_in_memory()?)
@@ -377,6 +404,13 @@ impl Catalog {
             params_from_iter(values),
             to_photo,
         )
+    }
+
+    /// How many photos there are, whatever the filter.
+    pub fn count(&self) -> Result<usize> {
+        let sql = format!("SELECT COUNT(*) FROM photos WHERE {}", photos_only());
+        let count: i64 = self.lock().query_row(&sql, [], |row| row.get(0))?;
+        Ok(count as usize)
     }
 
     /// Every directory that has photos in it, for the folder tree.
