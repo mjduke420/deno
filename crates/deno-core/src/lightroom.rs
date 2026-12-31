@@ -121,7 +121,7 @@ fn parse(packet: &str) -> Option<LightroomSettings> {
     })
 }
 
-/// Python's reader takes "+0.50" too, and so does this.
+/// Lightroom writes "+0.50".
 fn number(text: &str) -> Option<f64> {
     text.trim()
         .parse()

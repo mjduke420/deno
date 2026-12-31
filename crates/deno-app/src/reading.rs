@@ -119,7 +119,7 @@ mod tests {
     /// Reads the real catalog (a copy of it) and every 40th photo in it. Writes nothing there.
     #[test]
     #[ignore = "needs Mat's catalog and photos"]
-    fn files_say_what_the_python_version_catalogued() {
+    fn files_say_what_is_in_the_catalog() {
         let library = std::env::home_dir().unwrap().join("RawDenoise");
         let scratch = tempfile::tempdir().unwrap();
         std::fs::copy(
@@ -184,7 +184,7 @@ mod tests {
         }
         let each = 1000.0 / f64::from(compared);
         println!(
-            "{compared} photos: notes {:.1} ms, thumbnail {:.1} ms each; {same_name} thumbnails shared with Python",
+            "{compared} photos: notes {:.1} ms, thumbnail {:.1} ms each; {same_name} thumbnails already there",
             reading * each,
             making * each
         );

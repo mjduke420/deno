@@ -1,5 +1,4 @@
-//! What each control must and must not do, whatever the fitted numbers are. Ported from the
-//! Python version's `tests/test_develop_engine.py`.
+//! What each control must and must not do, whatever the fitted numbers are.
 
 mod common;
 

@@ -1,7 +1,6 @@
 //! SQLite catalog of the photo library: folders, photos, ratings and per-photo edits.
 //!
-//! The same file the Python version uses, readable by both. It only stores paths and metadata
-//! and never touches the RAW files.
+//! It only stores paths and metadata and never touches the RAW files.
 //!
 //! One connection behind a lock, since scans and exports run on other threads.
 
@@ -17,7 +16,7 @@ use crate::settings::{ENGINE_CURRENT, EditState};
 
 pub const SCHEMA_VERSION: i64 = 2;
 pub const MAX_RATING: u8 = 5;
-/// The copy made before the Rust version first opens a catalog.
+/// The copy made before a catalog from an earlier version is first opened.
 pub const BACKUP: &str = "catalog-before-rust.db";
 
 #[derive(Debug, thiserror::Error)]
@@ -215,7 +214,7 @@ impl Catalog {
     }
 
     /// Open the catalog in deno's own folder. The first time, before anything can be written, it is
-    /// copied to `BACKUP` beside it, as it was when only the Python version had used it.
+    /// copied to `BACKUP` beside it, as earlier versions of deno left it.
     pub fn open_library(folder: &Path) -> Result<Self> {
         let path = folder.join("catalog.db");
         let backup = folder.join(BACKUP);
@@ -245,7 +244,7 @@ impl Catalog {
     }
 
     fn prepare(mut connection: Connection) -> Result<Self> {
-        // The Python version may have the same file open.
+        // Another window may have the same file open.
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", true)?;
         connection.execute_batch(SCHEMA)?;
@@ -695,7 +694,7 @@ const SCHEMA: &str = "
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
-    -- Only the Rust version knows this one.
+    -- Photos the user deleted, so that a scan does not bring them back.
     CREATE TABLE IF NOT EXISTS removed_photos (
         path       TEXT PRIMARY KEY,
         filename   TEXT NOT NULL,
@@ -796,7 +795,7 @@ fn timestamp() -> String {
 }
 
 /// The one spelling of a path the catalog uses: absolute, with links and `..` resolved as far
-/// as the path exists. Same as Python's `Path.resolve()`.
+/// as the path exists.
 fn catalog_path(path: &Path) -> Result<String> {
     let absolute = std::path::absolute(path).map_err(|source| Error::File {
         path: path.to_path_buf(),

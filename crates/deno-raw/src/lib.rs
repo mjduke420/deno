@@ -1,7 +1,7 @@
 //! Reads RAW files: the sensor's values, how to turn them into colour, and what the camera
 //! noted about the shot.
 //!
-//! `profile.npz` was fitted to photos decoded by LibRaw, so this scales and colours them the
+//! The profile was fitted to photos decoded by LibRaw, so this scales and colours them the
 //! way LibRaw does. Doing it differently would shift the brightness of every photo.
 
 mod cameras;

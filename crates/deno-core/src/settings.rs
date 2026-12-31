@@ -1,7 +1,7 @@
 //! Everything that can be adjusted on a photo, and how it is stored.
 //!
-//! Edits are read and written as one JSON blob per photo, in the format the Python version
-//! uses. Reading is tolerant: anything missing, unknown or of the wrong type falls back to its
+//! Edits are read and written as one JSON blob per photo, in the format every
+//! version so far has used. Reading is tolerant: anything missing, unknown or of the wrong type falls back to its
 //! default, so a damaged or newer catalog never stops the library from opening.
 
 use serde::de::DeserializeOwned;
@@ -16,9 +16,9 @@ pub const MAX_TEMPERATURE: f64 = 12000.0;
 /// Either way.
 pub const MAX_TINT: f64 = 150.0;
 
-/// The Python version's first engine. Not carried over to Rust.
+/// The first engine there was. No longer here.
 pub const ENGINE_LEGACY: i64 = 1;
-/// The engine this version renders with, the Python version's third.
+/// The engine this version renders with, the third there was.
 pub const ENGINE_CURRENT: i64 = 3;
 
 /// The Basic panel. -100..100 unless noted.
@@ -72,7 +72,7 @@ pub struct LensSettings {
     /// -100..100, negative darkens the corners.
     pub vignetting: f64,
     pub remove_chromatic_aberration: bool,
-    /// Automatic corrections, for the lenses `profile.npz` knows.
+    /// Automatic corrections, for the lenses the profile knows.
     pub use_profile: bool,
 }
 
@@ -369,7 +369,7 @@ fn usable(name: &str, default: &Value, stored: &Value) -> Option<Value> {
     }
 }
 
-/// What Python's `bool()` makes of a stored value.
+/// Whether a stored value counts as a yes: anything but nothing, zero and empty.
 fn is_truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,

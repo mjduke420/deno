@@ -145,8 +145,8 @@ fn difference(ours: &Finished, theirs: &[f32]) -> f64 {
 }
 
 #[test]
-#[ignore = "needs the recorded references: see tests/reference/README.md"]
-fn whole_photos_match_the_python_version() {
+#[ignore = "needs the recorded references: see crates/deno-reference/README.md"]
+fn whole_photos_match_the_recorded_ones() {
     let mut wrong = Vec::new();
     for reference in deno_reference::all() {
         let raw = deno_raw::read(&reference.info.path).unwrap();
@@ -160,7 +160,7 @@ fn whole_photos_match_the_python_version() {
             line += &format!("  {name} {mean:.3}");
             // The engines agree to 0.01 from the same decode, so what is left is how the colours
             // between pixels are filled in. In dark photos at high ISO that treats noise cut off
-            // at black differently: see step 4 in docs/plans/rust-rewrite.md.
+            // at black differently: see "Colour" in docs/plans/roadmap.md.
             let limit = if reference.info.iso.unwrap() > 12800.0 {
                 6.0
             } else {
@@ -182,7 +182,7 @@ fn whole_photos_match_the_python_version() {
 /// The one photo Mat has both the RAW and Lightroom's export of here.
 #[test]
 #[ignore = "needs IMG_6870.CR3 and its Lightroom export"]
-fn the_rose_is_as_close_to_lightroom_as_python_got() {
+fn the_rose_is_as_close_to_lightroom_as_it_was() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let lightroom_file = folder.join("IMG_6870.jpg");
     let raw = deno_raw::read(&folder.join("IMG_6870.CR3")).unwrap();
@@ -193,5 +193,5 @@ fn the_rose_is_as_close_to_lightroom_as_python_got() {
     let theirs: Vec<f32> = theirs.rgb.iter().map(|value| f32::from(*value)).collect();
     let mean = difference(&ours, &theirs);
     println!("{mean:.3} levels from Lightroom at 1500 pixels");
-    assert!(mean < 5.7, "{mean}: the Python version is 5.50 off");
+    assert!(mean < 5.7, "{mean} levels off, and it was 5.50");
 }

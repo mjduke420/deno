@@ -1,4 +1,4 @@
-//! Decodes the reference photos and compares them with what the Python version got.
+//! Decodes the reference photos and compares them with recorded decodes.
 
 use deno_raw::{Turn, read};
 use rayon::prelude::*;
@@ -13,7 +13,7 @@ fn encode(linear: f32) -> f32 {
 }
 
 #[test]
-#[ignore = "needs the recorded references: see tests/reference/README.md"]
+#[ignore = "needs the recorded references: see crates/deno-reference/README.md"]
 fn half_size_decodes_match() {
     let mut worst = 0.0_f64;
     let mut portraits = 0;

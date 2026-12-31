@@ -1,7 +1,6 @@
 //! Develops photos: every slider, on the graphics card.
 //!
-//! A port of the Python version's `core/develop_engine.py`, held to it by
-//! `tests/against_python.rs`. One implementation renders both preview and export, so the two
+//! Held to recorded renders by `tests/against_recorded.rs`. One implementation renders both preview and export, so the two
 //! can't drift apart. Works in linear ProPhoto, which is wide enough that a red rose is not
 //! clipped before its first adjustment; sRGB only happens at the very end.
 

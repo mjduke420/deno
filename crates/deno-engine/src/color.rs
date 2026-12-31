@@ -123,7 +123,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn white_balance_matches_python() {
+    fn white_balance_matches_what_was_recorded() {
         for (temperature, tint, red, blue) in [
             (5500.0, 0.0, 1.0, 1.0),
             (2000.0, 0.0, 0.576304477663262, 9.211766795001742),
