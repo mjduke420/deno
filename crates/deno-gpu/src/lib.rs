@@ -5,8 +5,6 @@
 
 use std::sync::mpsc;
 
-use wgpu::util::DeviceExt;
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("no usable graphics card: {0}")]
@@ -64,6 +62,15 @@ impl Gpu {
         })
     }
 
+    /// A card that the window has already opened. It needs the card's full limits: see `new`.
+    pub fn shared(device: wgpu::Device, queue: wgpu::Queue, name: String) -> Self {
+        Self {
+            device,
+            queue,
+            name,
+        }
+    }
+
     /// Do some work on the card, with anything that goes wrong returned as an error.
     pub fn checked<T>(&self, work: impl FnOnce() -> T) -> Result<T, Error> {
         let invalid = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -114,7 +121,9 @@ impl Gpu {
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: (count * size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -135,13 +144,16 @@ impl Gpu {
         )
     }
 
+    // Not `create_buffer_init`, which panics when the card is full.
     fn filled(&self, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-        self.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage,
-            })
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: contents.len() as u64,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&buffer, 0, contents);
+        buffer
     }
 
     /// Run passes one after the other, each seeing what the ones before it wrote.

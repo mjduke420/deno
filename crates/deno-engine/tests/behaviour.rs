@@ -594,3 +594,61 @@ fn removing_colour_fringes_moves_red_and_blue_apart_and_shrinks_with_the_preview
     assert!(full[0] < 0.0 && full[1] == 0.0 && full[2] > 0.0, "{full:?}");
     assert!((half[0] * 2.0 / full[0] - 1.0).abs() < 0.05);
 }
+
+// ---------- the way to the screen ----------
+
+#[test]
+fn smaller_copies_average_what_each_pixel_covers() {
+    let values = noise(61 * 43 * 3);
+    let photo = upload(61, 43, 1.0, &values);
+    let (gpu, engine) = &*CARD;
+    let small = engine.reduced(gpu, &photo, 17, 12).unwrap();
+    assert_eq!((small.width, small.height), (17, 12));
+    assert!((small.scale - 17.0 / 61.0).abs() < 1e-9);
+    let expected = deno_raw::Image {
+        width: 61,
+        height: 43,
+        pixels: values.as_chunks().0.to_vec(),
+    }
+    .reduced(17, 12);
+    let ours = gpu.read(&small.pixels).unwrap();
+    for (ours, expected) in ours.iter().zip(expected.pixels.as_flattened()) {
+        assert!((ours - expected).abs() < 1e-3, "{ours} is not {expected}");
+    }
+    let same = engine.reduced(gpu, &photo, 500, 500).unwrap();
+    assert_eq!((same.width, same.height), (61, 43)); // never larger
+}
+
+#[test]
+fn the_texture_holds_the_photos_pixels() {
+    let (width, height) = (70, 9); // rows that need padding
+    let values: Vec<f32> = (0..width * height * 3)
+        .map(|n| (n % 256) as f32 / 255.0)
+        .collect();
+    let (gpu, engine) = &*CARD;
+    let texture = engine
+        .texture(gpu, &upload(width, height, 1.0, &values))
+        .unwrap();
+    let row = 512;
+    let copy = gpu.numbers("copy", row / 4 * height);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &copy,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row as u32),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let bytes: Vec<u8> = bytemuck::pod_collect_to_vec(&gpu.read(&copy).unwrap());
+    for (n, value) in values.iter().enumerate() {
+        let (pixel, channel) = (n / 3, n % 3);
+        let place = pixel / width * row + pixel % width * 4 + channel;
+        assert_eq!(f32::from(bytes[place]), (value * 255.0).round());
+    }
+}

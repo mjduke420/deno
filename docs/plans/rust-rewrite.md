@@ -1,6 +1,6 @@
 # Plan: deno in Rust
 
-Status: steps 1 to 8 done on 2026-12-30, and Mat is happy with the quality. Next: step 9. Written 2026-12-30.
+Status: steps 1 to 9 done on 2026-12-30, and Mat is happy with the quality. Next: step 10. Written 2026-12-30.
 
 The Python version is frozen: no new features go into it, and everything new is Rust only.
 
@@ -220,12 +220,18 @@ Speed: read 0.25 s, render 0.36 s, JPEG 0.4 s. It needs about 4 GB on the card, 
 of memory" while a language model fills it. Python falls back to the CPU; Rust has no such fallback.
 Depends on: 4, 7. **Decision point:** if quality is not there, stop before building the window.
 
-### Step 9: Window with one photo
-Files: `crates/deno-app/src/{main,photo_view}.rs`
+### Step 9: Window with one photo (done)
+Files: `crates/deno-app/src/`, `crates/deno-engine/src/screen.rs`
 Do: open a RAW, draw the engine's texture directly, fit and 100% zoom, pan, Basic sliders.
 Acceptance: slider moves under 16 ms at 1920x1080, measured and printed with `--timings`; another
 program filling the GPU costs a frame, not a crash.
 Test: `cargo run --release -p deno-app -- --timings IMG_6870.CR3`
+Measured at 1920x1080 with every slider in use: 5 ms to render, 10 ms for a whole frame (as fast as the
+screen refreshes). At 100% a slider moves a smaller render at once, and the sharp one (about 80 ms)
+follows when it has rested for 0.15 s.
+When the card is full: the last picture stays and it tries again every second; a photo being opened
+waits. Starting needs about 200 MB free, or it closes with "Not enough memory left".
+Not in it yet: saving edits (step 11). Photos open from the command line or by dropping a file.
 Depends on: 7
 
 ### Step 10: Library

@@ -11,6 +11,7 @@ mod detail;
 mod grading;
 mod lens;
 mod profile;
+mod screen;
 
 use deno_core::settings::{LensSettings, LookSettings, ToneSettings};
 use deno_gpu::{Error, Gpu, Kernel, Pass};
@@ -20,6 +21,7 @@ use detail::{Noise, Sharpen};
 use lens::Corrector;
 pub use lens::Lens;
 use profile::PROFILE;
+use screen::Screen;
 
 /// Long edge of the reduced copy that neighbourhood steps work on.
 const ANALYSIS_SIZE: f64 = 768.0;
@@ -65,6 +67,7 @@ pub struct Engine {
     clean_colors: [Kernel; 4],
     sharpen: [Kernel; 3],
     lens: Corrector,
+    screen: Screen,
 }
 
 /// Mirrors `Settings` in tone.wgsl.
@@ -112,6 +115,7 @@ impl Engine {
             clean_colors: gpu.kernels(&[COMMON, DETAIL].concat(), clean_colors)?,
             sharpen: gpu.kernels(&[COMMON, DETAIL].concat(), sharpen)?,
             lens: Corrector::new(gpu)?,
+            screen: Screen::new(gpu)?,
             open,
             apply_curves,
             finish,
@@ -123,6 +127,22 @@ impl Engine {
             local_contrast,
             camera: gpu.checked(|| gpu.upload("camera profile", PROFILE.table("lut")))?,
         })
+    }
+
+    /// A smaller copy for a preview, each pixel the average of the area it covers.
+    pub fn reduced(
+        &self,
+        gpu: &Gpu,
+        photo: &Photo,
+        width: u32,
+        height: u32,
+    ) -> Result<Photo, Error> {
+        self.screen.reduced(gpu, photo, width, height)
+    }
+
+    /// A finished photo as a texture for the window to draw.
+    pub fn texture(&self, gpu: &Gpu, photo: &Photo) -> Result<wgpu::Texture, Error> {
+        self.screen.texture(gpu, photo)
     }
 
     /// Undo what the lens did, and apply the lens sliders. Comes before [`Engine::develop`], and
