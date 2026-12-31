@@ -104,7 +104,12 @@ fn made_files(library: &Path, photo: &Path) -> Vec<PathBuf> {
     };
     let denoise = library.join("denoise");
     let mut files = vec![library.join("thumbs").join(format!("{key}.jpg"))];
-    for ending in ["12bit.png", "wide.12bit.png", "png"] {
+    for ending in [
+        "12bit.png",
+        "wide.12bit.png",
+        "png",
+        crate::denoised::ENDING,
+    ] {
         files.push(denoise.join(format!("{key}.{ending}")));
     }
     files
@@ -233,7 +238,7 @@ mod tests {
         for beside in ["a b%\u{e9}.JPG", "a b%\u{e9}.CR3.xmp"] {
             std::fs::write(place.raw(beside), "beside").unwrap();
         }
-        assert_eq!(place.made(), 4);
+        assert_eq!(place.made(), 5);
         let outcome = place.delete(How::Trash);
         assert_eq!(
             (outcome.deleted.len(), outcome.kept.len()),
@@ -296,7 +301,7 @@ mod tests {
         let left = &place.photos()[0];
         assert_eq!((left.rating, left.edits()), (4, edits));
         assert!(place.raw("3.CR3").exists());
-        assert_eq!(place.made(), 4);
+        assert_eq!(place.made(), 5);
     }
 
     #[test]
@@ -311,7 +316,7 @@ mod tests {
             "{outcome:?}"
         );
         assert!(place.raw("a.CR3").exists());
-        assert_eq!((place.names().len(), place.made()), (1, 4));
+        assert_eq!((place.names().len(), place.made()), (1, 5));
     }
 
     #[test]
@@ -341,7 +346,7 @@ mod tests {
         let outcome = delete(&place.catalog, &place.deno(), &photos, only, never, go_on);
         assert_eq!(outcome.deleted.len(), 1);
         assert!(place.raw("a.CR3").exists());
-        assert_eq!(place.made(), 4);
+        assert_eq!(place.made(), 5);
         for _ in 0..2 {
             let again = place.scan();
             assert_eq!((again.added, again.left_out, again.unchanged), (0, 1, 1));
