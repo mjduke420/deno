@@ -16,7 +16,10 @@ const USAGE: &str = "\
 deno-cli info <photo>               what the file says about the shot
 deno-cli half <photo> <out.png>     the undeveloped photo at half size, for a look
 deno-cli export <photo> <out.jpg> [--settings-from <jpg or xmp>] [--quality <1 to 100>]
-                                    the finished photo, with a Lightroom file's settings if given";
+                [--denoise <0 to 1>] [--library <folder>]
+                                    the finished photo, with a Lightroom file's settings if given,
+                                    denoised by the amount given, keeping the denoised photo in
+                                    the library's denoise folder if given";
 const DEFAULT_QUALITY: u8 = 95;
 
 fn main() -> ExitCode {
@@ -29,6 +32,8 @@ fn main() -> ExitCode {
             Some(options) => export(Path::new(photo), Path::new(out), &options),
             None => return usage(),
         },
+        // For the lab, to hold against its own denoising: not in the usage.
+        ["denoised-bayer", photo, out] => denoised_bayer(Path::new(photo), Path::new(out)),
         _ => return usage(),
     };
     match result {
@@ -48,6 +53,8 @@ fn usage() -> ExitCode {
 struct ExportOptions<'a> {
     settings_from: Option<&'a Path>,
     quality: u8,
+    denoise: Option<f64>,
+    library: Option<&'a Path>,
 }
 
 impl<'a> ExportOptions<'a> {
@@ -55,6 +62,8 @@ impl<'a> ExportOptions<'a> {
         let mut found = Self {
             settings_from: None,
             quality: DEFAULT_QUALITY,
+            denoise: None,
+            library: None,
         };
         let (pairs, []) = options.as_chunks() else {
             return None;
@@ -66,6 +75,11 @@ impl<'a> ExportOptions<'a> {
                     let quality = value.parse().ok();
                     found.quality = quality.filter(|quality| (1..=100).contains(quality))?;
                 }
+                ["--denoise", value] => {
+                    let amount = value.parse().ok();
+                    found.denoise = Some(amount.filter(|amount| (0.0..=1.0).contains(amount))?);
+                }
+                ["--library", folder] => found.library = Some(Path::new(folder)),
                 _ => return None,
             }
         }
@@ -77,8 +91,12 @@ fn export(photo: &Path, out: &Path, options: &ExportOptions) -> Result<(), Box<d
     if out.exists() {
         return Err(format!("{}: already exists", out.display()).into());
     }
-    let raw = read(photo)?;
-    let edits = match options.settings_from {
+    let raw = if options.denoise.is_some() {
+        read_with(photo, deno_raw::read_for_denoise)?
+    } else {
+        read(photo)?
+    };
+    let mut edits = match options.settings_from {
         None => EditState::default(),
         Some(file) => {
             let settings = lightroom::read(file)
@@ -90,9 +108,20 @@ fn export(photo: &Path, out: &Path, options: &ExportOptions) -> Result<(), Box<d
             settings.edits_for(raw.metadata.white_balance)
         }
     };
+    if let Some(amount) = options.denoise {
+        edits.denoise_enabled = true;
+        edits.denoise_amount = amount;
+    }
+    let kept = match options.library {
+        Some(library) => Some(
+            deno_core::denoised::path_for(library, photo)
+                .map_err(|error| format!("{}: {error}", photo.display()))?,
+        ),
+        None => None,
+    };
     let renderer = Renderer::new()?;
     let start = Instant::now();
-    let finished = renderer.render(&raw, &edits)?;
+    let finished = renderer.render_kept(&raw, &edits, kept.as_deref())?;
     println!(
         "rendered in {} ms on {}",
         start.elapsed().as_millis(),
@@ -111,10 +140,65 @@ fn export(photo: &Path, out: &Path, options: &ExportOptions) -> Result<(), Box<d
 }
 
 fn read(photo: &Path) -> Result<RawPhoto, deno_raw::Error> {
+    read_with(photo, deno_raw::read)
+}
+
+fn read_with(
+    photo: &Path,
+    how: fn(&Path) -> Result<RawPhoto, deno_raw::Error>,
+) -> Result<RawPhoto, deno_raw::Error> {
     let start = Instant::now();
-    let raw = deno_raw::read(photo)?;
+    let raw = how(photo)?;
     println!("read in {} ms", start.elapsed().as_millis());
     Ok(raw)
+}
+
+/// The photo's packed sensor values denoised at full strength, as a NumPy file of float32
+/// shaped (4, height, width): R, G1, G2, B in DN less black, unclipped.
+fn denoised_bayer(photo: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
+    let raw = read_with(photo, deno_raw::read_for_denoise)?;
+    let sensor = raw.sensor.as_ref().ok_or("no sensor values")?;
+    let noise = &sensor.noise;
+    let b_from = if noise.measured {
+        "the margin"
+    } else {
+        "the table"
+    };
+    println!(
+        "a {:?}, b {:?} from {b_from}, balance {:?}",
+        noise.a, noise.b, sensor.balance
+    );
+    let mut target = create(out)?;
+    let renderer = Renderer::new()?;
+    let start = Instant::now();
+    let values = renderer.denoised(sensor, None)?;
+    println!(
+        "denoised in {} ms on {}",
+        start.elapsed().as_millis(),
+        renderer.gpu.name
+    );
+    write_npy(&mut target, &values, [4, sensor.height, sensor.width])?;
+    Ok(target.flush()?)
+}
+
+/// NumPy's format 1.0: a header saying type and shape, then the values.
+fn write_npy(out: &mut impl Write, values: &[f32], shape: [usize; 3]) -> std::io::Result<()> {
+    let [planes, height, width] = shape;
+    let mut header = format!(
+        "{{'descr': '<f4', 'fortran_order': False, 'shape': ({planes}, {height}, {width}), }}"
+    );
+    // Magic, version and length take 10 bytes; the whole header is a multiple of 64.
+    while (10 + header.len() + 1) % 64 != 0 {
+        header.push(' ');
+    }
+    header.push('\n');
+    out.write_all(b"\x93NUMPY\x01\x00")?;
+    out.write_all(&(header.len() as u16).to_le_bytes())?;
+    out.write_all(header.as_bytes())?;
+    for value in values {
+        out.write_all(&value.to_le_bytes())?;
+    }
+    Ok(())
 }
 
 fn info(photo: &Path) -> Result<(), Box<dyn Error>> {
@@ -169,4 +253,37 @@ fn write_png(out: impl Write, image: &Image) -> Result<(), Box<dyn Error>> {
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header()?.write_image_data(&bytes)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn npy_files_have_numpys_header() {
+        let mut out = Vec::new();
+        write_npy(&mut out, &[1.0, -2.5], [1, 1, 2]).unwrap();
+        assert_eq!(&out[..8], b"\x93NUMPY\x01\x00");
+        let length = usize::from(u16::from_le_bytes([out[8], out[9]]));
+        assert_eq!((10 + length) % 64, 0);
+        let header = std::str::from_utf8(&out[10..10 + length]).unwrap();
+        assert!(
+            header.starts_with("{'descr': '<f4', 'fortran_order': False, 'shape': (1, 1, 2), }")
+        );
+        assert!(header.ends_with('\n'));
+        assert_eq!(
+            &out[10 + length..],
+            [1.0_f32, -2.5].map(f32::to_le_bytes).as_flattened()
+        );
+    }
+
+    #[test]
+    fn denoise_takes_an_amount_from_0_to_1() {
+        let options = ExportOptions::parse(&["--denoise", "0.5", "--library", "/a"]).unwrap();
+        assert_eq!(options.denoise, Some(0.5));
+        assert_eq!(options.library, Some(Path::new("/a")));
+        assert!(ExportOptions::parse(&["--denoise", "1.5"]).is_none());
+        assert!(ExportOptions::parse(&["--denoise"]).is_none());
+        assert_eq!(ExportOptions::parse(&[]).unwrap().denoise, None);
+    }
 }
