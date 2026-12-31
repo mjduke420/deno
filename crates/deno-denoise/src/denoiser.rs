@@ -181,7 +181,17 @@ impl Denoiser {
             width,
             height,
         };
-        self.denoise_with(gpu, photo, noise, balance, Tiling::default())
+        self.denoise_with(gpu, photo, noise, balance, self.tiling())
+    }
+
+    /// The tiles `denoise_packed` cuts for this network: the halo grows with its levels.
+    pub fn tiling(&self) -> Tiling {
+        Tiling::for_levels(self.levels())
+    }
+
+    /// How many times the network halves the image.
+    pub fn levels(&self) -> usize {
+        self.weights.levels
     }
 
     /// As `denoise_packed`, with other tiles.

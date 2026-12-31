@@ -138,7 +138,11 @@ fn the_shipped_network_matches_pytorch() {
     let bytes = include_bytes!("../tests/data/shipped_reference.bin");
     let (difference, change) = against(&CARD.1, bytes);
     assert!(change > 50.0);
-    assert!(difference < 0.05, "{difference}");
+    // The shipped network has 6 levels, so the coarsest band of this 192 x 128 image is 3 x 2
+    // pixels and f32 rounding shows most at the image's corner (0.11 DN where it changes 1300;
+    // the mean is under 0.001 DN). Photos are mirrored out 32 pixels first, so their corners
+    // are never the network's.
+    assert!(difference < 0.2, "{difference}");
 }
 
 #[test]
@@ -259,7 +263,9 @@ fn gains_of_one_change_nothing() {
 /// largest change denoising makes.
 fn tilings_differ(first: Tiling, second: Tiling) -> (f32, f32, f32) {
     let (gpu, denoiser) = &*CARD;
-    let (width, height) = (360, 300);
+    // Sized to the tiles, so there are a few cuts each way: 360 x 300 for tiles of 192.
+    let tile = first.tile.min(second.tile);
+    let (width, height) = (tile * 15 / 8, tile * 25 / 16);
     let input = scene(width, height);
     let photo = Packed {
         values: &input,
@@ -282,13 +288,17 @@ fn tilings_differ(first: Tiling, second: Tiling) -> (f32, f32, f32) {
     (largest, mean, worst(&input, &two))
 }
 
-/// Tiles of 192 with the default halo and ramp.
-const SMALL: Tiling = Tiling {
-    tile: 192,
-    halo: 32,
-    overlap: 16,
-    border: 32,
-};
+/// Small tiles with the shipped network's own halo and ramp: two steps of whole levels more
+/// than the halos and ramps (tiles of 192 for 4 levels, 352 for 6).
+fn small() -> Tiling {
+    let (_, denoiser) = &*CARD;
+    let tiling = denoiser.tiling();
+    let whole = 1 << denoiser.levels();
+    Tiling {
+        tile: 2 * (tiling.halo + tiling.overlap + whole),
+        ..tiling
+    }
+}
 
 /// Tiled against one tile for the whole photo. The noise here is about 250 DN. Without a halo
 /// they differ by about 25 DN next to the cuts (and by up to 80 DN when tiles also started off
@@ -300,11 +310,11 @@ fn tiles_leave_no_seams() {
         border: 32,
         ..WHOLE
     };
-    let (largest, mean, change) = tilings_differ(SMALL, whole);
+    let (largest, mean, change) = tilings_differ(small(), whole);
     let no_halo = Tiling {
         halo: 0,
         overlap: 48,
-        ..SMALL
+        ..small()
     };
     let (before, _, _) = tilings_differ(no_halo, whole);
     println!(
@@ -318,9 +328,17 @@ fn tiles_leave_no_seams() {
 /// Two grids whose cuts fall in different places agree as closely.
 #[test]
 fn two_tile_grids_agree() {
-    let other = Tiling { tile: 256, ..SMALL };
-    let (largest, mean, _) = tilings_differ(SMALL, other);
-    println!("tiles of 192 against 256: largest {largest} DN, mean {mean} DN");
+    let small = small();
+    let whole = 1 << CARD.1.levels();
+    let other = Tiling {
+        tile: small.tile + whole,
+        ..small
+    };
+    let (largest, mean, _) = tilings_differ(small, other);
+    println!(
+        "tiles of {} against {}: largest {largest} DN, mean {mean} DN",
+        small.tile, other.tile
+    );
     assert!(largest < BOUND && mean < 0.2, "{largest} {mean}");
 }
 

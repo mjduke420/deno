@@ -4,7 +4,8 @@
 //! cargo run --release -p deno-denoise --example tile_check -- PHOTO OUT X Y WIDTH HEIGHT TILE HALO OVERLAP BORDER
 //!
 //! X, Y, WIDTH, HEIGHT are in packed pixels. OUT gets the crop and the result, float32 shaped
-//! (2, 4, HEIGHT, WIDTH) in NumPy's format: input first.
+//! (2, 4, HEIGHT, WIDTH) in NumPy's format: input first. DENO_WEIGHTS=FILE uses that weights file
+//! instead of the shipped one.
 
 use std::error::Error;
 use std::io::Write;
@@ -41,7 +42,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         sensor.noise.a, sensor.noise.b, sensor.balance
     );
     let gpu = Gpu::new()?;
-    let denoiser = Denoiser::with_default_weights(&gpu)?;
+    // DENO_WEIGHTS names another weights file, to try one before it ships.
+    let denoiser = match std::env::var_os("DENO_WEIGHTS") {
+        Some(path) => Denoiser::new(&gpu, &std::fs::read(path)?)?,
+        None => Denoiser::with_default_weights(&gpu)?,
+    };
     let noise = Noise {
         a: sensor.noise.a,
         b: sensor.noise.b,

@@ -307,7 +307,8 @@ mod tests {
     #[test]
     fn the_shipped_weights_read() {
         let weights = Weights::parse(crate::DEFAULT_WEIGHTS).unwrap();
-        assert_eq!(weights.levels, 4);
+        // The levels come from the file: the shipped network has 6, earlier ones had 4.
+        assert!((weights.widths.len()..=8).contains(&weights.levels));
         assert_eq!(weights.widths, [32, 64, 96, 128]);
         assert_eq!(weights.slope, 0.1);
         assert_eq!(weights.offset("unet.enc.0.0.weight"), 0);

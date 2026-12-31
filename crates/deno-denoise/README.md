@@ -26,15 +26,18 @@ black level taken away and nothing clipped, so values below 0 stay below 0.
 The coarsest level of the pyramid is never touched, so large areas cannot change colour, and a
 gain can only take away, never add.
 
-A photo is done in tiles of 512 x 512 packed pixels, after mirroring 32 pixels all round the
-photo. Next to a cut the network does not see what lies beyond it, so the outer 32 pixels of a
+A photo is done in tiles, after mirroring 32 pixels all round the photo. The tiles depend on
+how many levels the network has (`Tiling::for_levels`): up to 4 levels, 512 x 512 packed pixels
+with a halo of 32; above that, 768 x 768 with a halo that grows 32 pixels a level (96 for the
+shipped network's 6), as each level more doubles how far the coarse bands reach. Next to a cut the network does not see what lies beyond it, so the outer pixels of a
 tile's inner sides (the halo) do not count; inside the halo, tiles are blended with linear ramps
-16 pixels wide. Every tile starts at a multiple of 16: the network halves the image four times,
-so the same pixels at another offset come out a little different. The last tile of a row or
+16 pixels wide. Every tile starts at a multiple of 2 to the levels (64 for 6 levels): the network halves the
+image that many times, so the same pixels at another offset come out a little different. The last tile of a row or
 column ends at the photo's edge and may be shorter. Tiled, the result is within a few DN of one
 tile for the whole photo (on real photos at ISO 51200 and 102400, at most 1.4 and 6.4 DN against
-a near exact tiling; before the halo and the grid, 35 and 82 DN). The lab's `denoise_full` in
-`infer.py` has no halo and no grid; `export_tiled_reference.py` has both.
+a near exact tiling; before the halo and the grid, 35 and 82 DN; the 6 level network with its
+tiles: 2.3 DN at ISO 102400, mean 0.05). The lab's `denoise_full` in `infer.py` cuts the same
+tiles; against it, deno is within 4.1 DN (mean 0.27) inside a whole photo at ISO 102400.
 
 ## BGPP
 
@@ -71,7 +74,7 @@ let clean = denoiser.denoise_packed(&gpu, &packed, width, height, noise, balance
 ## Weights
 
 `weights/denoise.weights` is built into the crate. It is the BGPP network the lab calls
-`bgpp_init_v1` (session 1, job 0055). To use a newly trained network, export it with the lab's
+`bgpp6_v1` (6 levels, session 2, job 006-bgpp6-v1); before it, `bgpp_init_v1` (4 levels). To use a newly trained network, export it with the lab's
 `export_weights.py NAME OUT_DIR shipped`, copy `shipped.weights` over `weights/denoise.weights` and
 `shipped_reference.bin` over `tests/data/shipped_reference.bin` (the test that checks the shipped
 network against PyTorch). `tests/data/bgp.weights` is the first BGP network, kept only to test the
@@ -86,10 +89,13 @@ f32. f16 would overflow.
 
 ## Speed and memory
 
-On an RTX 3090 a 24 megapixel photo (3000 x 2000 packed) takes about 1.2 s, measured while another
-program was training on the same card. The whole process peaks at about 1 GB of card memory
-(1045 MiB for `examples/tile_check.rs` on a whole photo, as nvidia-smi showed it), driver included. Most of the rest is the photo itself (the input, the result and the
-blend weights) and one tile's buffers.
+On an RTX 3090 a 24 megapixel photo (3000 x 2000 packed) takes about 1.6 s with the shipped 6
+level network in tiles of 768 (1.15 s for the earlier 4 level one in tiles of 512), measured
+while another program was training on the same card. The whole process peaks at about 2.1 GB of
+card memory with 6 levels (2065 MiB for `examples/tile_check.rs` on a whole photo, as nvidia-smi
+showed it, driver included; tiles of 1024 would take 1.4 s and 2.6 GB; 4 levels in tiles of 512
+took 1045 MiB). The rest is the photo itself (the input, the result and the blend weights) and
+one tile's buffers.
 
 To time it:
 
@@ -109,13 +115,17 @@ cargo test --release -p deno-denoise -- --ignored --nocapture
   (a briefly trained network with noise added to its heads, as trained heads are not yet at
   hand). Largest difference about 0.008 DN whole and 0.002 DN tiled. Run the tiled one through
   `export_tiled_reference.py` with that weights file.
-- `tiles_leave_no_seams` and `two_tile_grids_agree`: on a noisy made up image, tiles of 192
-  against one tile, and tiles of 192 against 256, agree within 8 DN (about 4 and 1.6 DN, at the
-  photo's edge; the noise is about 250 DN).
+- `the_shipped_network_matches_pytorch`: the shipped weights, whole, within 0.2 DN (0.11 DN at
+  one corner of the 192 x 128 image, where the 6 level network's coarsest band is 3 x 2 pixels;
+  mean under 0.001 DN).
+- `tiles_leave_no_seams` and `two_tile_grids_agree`: on a noisy made up image, small tiles with
+  the shipped network's own halo (352 for 6 levels) against one tile, and against tiles one step
+  of whole levels bigger, agree within 8 DN (about 5.5 and 2 DN, at the photo's edge; the noise
+  is about 250 DN).
 - Gains of one change nothing, an untrained BGPP changes next to nothing, and broken weights files
   and bad input are errors.
 
-`examples/tile_check.rs` denoises a crop of a photo with any tiling, for the lab's
+`examples/tile_check.rs` denoises a crop of a photo with any tiling (and with `DENO_WEIGHTS=FILE`, any weights), for the lab's
 `seams_measure.py` and `seams_full.py`.
 
 If the weights change, the reference files in `tests/data` have to be written again from the

@@ -38,6 +38,23 @@ pub struct Span {
 }
 
 impl Tiling {
+    /// The tiling for a network that halves the image `levels` times. Up to 4 levels this is
+    /// the default. Each level more doubles how far the coarse bands reach, so the halo grows by
+    /// 32 pixels a level and tiles are 768, to keep the share of work spent on halos small.
+    /// With 6 levels on a real photo at ISO 102400 this is within 2.3 DN (mean 0.05) of tiles
+    /// of 2048 with a halo of 320 (the lab's `seams_full.py`, session 3). A 24 megapixel photo
+    /// then takes 1.6 s and 2.1 GB of card memory; tiles of 1024 take 1.4 s but 2.6 GB.
+    pub fn for_levels(levels: usize) -> Self {
+        if levels <= 4 {
+            return Self::default();
+        }
+        Self {
+            tile: 768,
+            halo: 32 * (levels - 3),
+            ..Self::default()
+        }
+    }
+
     /// Spans along a side of `size` (mirrored) pixels. Every tile starts at a multiple of
     /// `align`: the network halves the image several times, so it gives a slightly different
     /// answer for the same pixels shifted by an amount that is not a multiple of that. Aligned,
@@ -105,6 +122,15 @@ mod tests {
         }
         // Every pixel has some weight, so dividing by the total is safe.
         assert!(total.iter().all(|&sum| sum >= 1.0));
+    }
+
+    #[test]
+    fn more_levels_get_a_wider_halo() {
+        assert_eq!(Tiling::for_levels(4), Tiling::default());
+        let six = Tiling::for_levels(6);
+        assert_eq!((six.tile, six.halo, six.overlap), (768, 96, 16));
+        // Still room to step on the grid of whole levels, even for the most levels a file may have.
+        assert!(Tiling::for_levels(8).step(1 << 8) > 0);
     }
 
     #[test]
