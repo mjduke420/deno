@@ -183,15 +183,14 @@ fn every_setting_has_a_control_that_moves_only_it() {
     }
     click(&mut harness, "Remove Chromatic Aberration");
     reached.extend(changed(edits(harness.state())));
+    harness.state_mut().reset();
+    harness.run_steps(30);
+    click(&mut harness, "Enable Denoise");
+    reached.extend(changed(edits(harness.state())));
 
     let missing: Vec<_> = all_settings().difference(&reached).cloned().collect();
-    // The profile switch is for lenses with a profile, tested below; denoise is a later step.
-    let expected = [
-        ".denoise_amount",
-        ".denoise_enabled",
-        ".lens.use_profile",
-        ".tone.engine",
-    ];
+    // The profile switch is for lenses with a profile, tested below.
+    let expected = [".lens.use_profile", ".tone.engine"];
     assert_eq!(missing, expected);
 }
 
@@ -401,4 +400,26 @@ fn trying_out_settings_never_saves_them() {
     editor.try_out(brighter(3.0));
     editor.close();
     assert!(catalog.edits(ids[0]).unwrap().is_default());
+}
+
+#[test]
+fn denoise_is_saved_and_undone_like_any_setting() {
+    let (catalog, ids) = catalog(1);
+    let mut harness = harness(&catalog, ids[0]);
+    click(&mut harness, "Enable Denoise");
+    rest(&mut harness);
+    let strength = harness.get_by_label("Strength value").rect().center();
+    let track = strength - vec2(120.0, 0.0);
+    drag(&mut harness, track, track - vec2(40.0, 0.0));
+    rest(&mut harness);
+    let stored = catalog.edits(ids[0]).unwrap();
+    assert!(stored.denoise_enabled);
+    assert!(stored.denoise_amount < 0.75, "{}", stored.denoise_amount);
+    harness.state_mut().undo();
+    assert_eq!(edits(harness.state()).denoise_amount, 0.75);
+    assert!(edits(harness.state()).denoise_enabled);
+    harness.state_mut().undo();
+    assert!(!edits(harness.state()).denoise_enabled);
+    harness.state_mut().close();
+    assert!(!catalog.edits(ids[0]).unwrap().denoise_enabled);
 }

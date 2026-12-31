@@ -3,6 +3,7 @@
 pub mod basic;
 pub mod color;
 pub mod curve;
+pub mod denoise;
 pub mod detail;
 pub mod histogram;
 
