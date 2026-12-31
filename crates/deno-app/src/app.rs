@@ -61,6 +61,8 @@ pub struct App {
     scrolling: Option<Scrolling>,
     screenshot: Option<PathBuf>,
     start_zoomed: bool,
+    /// `--denoise`: turn denoise on for the photo opened, without saving it.
+    denoise_on_open: bool,
 }
 
 /// The photo in the window.
@@ -126,6 +128,7 @@ impl App {
             scrolling: (options.timings && !has_photo).then(Scrolling::new),
             screenshot: options.screenshot,
             start_zoomed: options.zoom,
+            denoise_on_open: options.denoise,
         };
         if let Some(photo) = options.photo {
             app.open(photo, &context.egui_ctx);
@@ -357,6 +360,13 @@ impl App {
                     self.view = PhotoView::default();
                     let lens = lens_of(&opened.metadata);
                     self.editor.open(self.current, lens.clone());
+                    if self.denoise_on_open
+                        && let Some(edits) = self.editor.edits()
+                    {
+                        let mut edits = edits.clone();
+                        edits.denoise_enabled = true;
+                        self.editor.try_out(edits);
+                    }
                     self.photo = Some(Open {
                         id: self.current,
                         size: vec2(opened.photo.width as f32, opened.photo.height as f32),
@@ -495,7 +505,8 @@ impl App {
                 ui.painter().galley(corner, text, theme::TEXT);
             }
         }
-        if self.preview.is_finished(&edits, wanted) {
+        let denoised = self.denoising.as_ref().is_none_or(Denoising::is_settled);
+        if self.preview.is_finished(&edits, wanted) && denoised {
             self.photograph_the_window(ui.ctx());
         }
         self.run_timings(ui, canvas, wanted, density);

@@ -48,6 +48,8 @@ pub struct Denoising {
     amounts: Sender<f64>,
     news: Receiver<News>,
     asked: Option<f64>,
+    /// The strength of the newest blend that came.
+    came: Option<f64>,
 }
 
 impl Denoising {
@@ -68,6 +70,7 @@ impl Denoising {
             amounts,
             news,
             asked: None,
+            came: None,
         }
     }
 
@@ -85,10 +88,21 @@ impl Denoising {
         loop {
             match self.news.try_recv() {
                 Ok(News::Ready) => self.state = State::Ready,
-                Ok(News::Blended(amount, photo)) => newest = Some((amount, photo)),
+                Ok(News::Blended(amount, photo)) => {
+                    self.came = Some(amount);
+                    newest = Some((amount, photo));
+                }
                 Ok(News::Failed(reason)) => self.state = State::Failed(reason),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => return newest,
             }
+        }
+    }
+
+    /// Whether the last strength asked for has come, or never will.
+    pub fn is_settled(&self) -> bool {
+        match self.state {
+            State::Failed(_) => true,
+            State::Working | State::Ready => self.asked.is_none() || self.came == self.asked,
         }
     }
 
@@ -186,5 +200,61 @@ mod tests {
         }
         assert_eq!(latest(0.5, &wanted), 0.3);
         assert!(wanted.try_recv().is_err());
+    }
+
+    /// Denoises one of the real photos into a scratch library, twice. Writes nothing else.
+    #[test]
+    #[ignore = "needs Mat's photos and a graphics card"]
+    fn a_photo_is_denoised_kept_and_blended() {
+        use std::time::{Duration, Instant};
+        let photo = std::env::var_os("DENO_PHOTO").expect("DENO_PHOTO: a CR3 file");
+        let photo = PathBuf::from(photo);
+        let scratch = tempfile::tempdir().unwrap();
+        let gpu = Arc::new(Gpu::new().unwrap());
+        let tools = Tools {
+            demosaicer: Arc::new(Demosaicer::new(&gpu).unwrap()),
+            gpu,
+            denoiser: Arc::default(),
+            library: scratch.path().to_path_buf(),
+        };
+        for round in 0..2 {
+            let start = Instant::now();
+            let mut denoising = Denoising::start(photo.clone(), tools.clone(), Context::default());
+            denoising.ask(0.5);
+            let blended = loop {
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "{:?}",
+                    denoising.state
+                );
+                if let Some(blended) = denoising.receive() {
+                    break blended;
+                }
+                assert!(
+                    !matches!(denoising.state, State::Failed(_)),
+                    "{:?}",
+                    denoising.state
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+            let first = start.elapsed();
+            denoising.ask(0.9);
+            let again = loop {
+                if let Some(blended) = denoising.receive() {
+                    break blended;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
+            println!(
+                "round {round}: first blend after {first:?}, the next {:?} later",
+                start.elapsed() - first
+            );
+            assert_eq!((blended.0, again.0), (0.5, 0.9));
+            assert!(denoising.is_settled());
+            let kept = deno_core::denoised::path_for(scratch.path(), &photo).unwrap();
+            assert!(kept.exists());
+        }
+        // Let the threads let go of the card before it goes.
+        thread::sleep(Duration::from_millis(200));
     }
 }

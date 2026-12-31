@@ -35,7 +35,8 @@ deno-app [photo] [options]
   --timings            move every Basic slider, or without a photo scroll through the library,
                        print how long each move takes, and close
   --screenshot <png>   save a picture of the window once everything is up, and close
-  --zoom               with --screenshot: at 100% instead of the whole photo";
+  --zoom               with --screenshot: at 100% instead of the whole photo
+  --denoise            with a photo: turn denoise on, without saving it";
 
 #[derive(Default)]
 pub struct Options {
@@ -44,6 +45,7 @@ pub struct Options {
     timings: bool,
     screenshot: Option<PathBuf>,
     zoom: bool,
+    denoise: bool,
 }
 
 impl Options {
@@ -55,6 +57,7 @@ impl Options {
             match argument.as_str() {
                 "--timings" => options.timings = true,
                 "--zoom" => options.zoom = true,
+                "--denoise" => options.denoise = true,
                 "--library" => options.library = Some(value()?.into()),
                 "--screenshot" => options.screenshot = Some(value()?.into()),
                 flag if flag.starts_with("--") => return None,
