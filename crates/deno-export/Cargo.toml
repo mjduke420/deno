@@ -7,14 +7,18 @@ description = "From a RAW file and its edits to a finished JPEG"
 
 [dependencies]
 deno-core.workspace = true
+deno-denoise.workspace = true
 deno-engine.workspace = true
 deno-gpu.workspace = true
 deno-raw.workspace = true
+half = "2"
 jpeg-encoder = "0.7"
 rayon.workspace = true
+sha2 = "0.11"
 thiserror.workspace = true
 
 [dev-dependencies]
 deno-reference.workspace = true
+tempfile.workspace = true
 kamadak-exif = "0.6"
 zune-jpeg = "0.5"

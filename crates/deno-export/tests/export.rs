@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use deno_core::lightroom;
 use deno_core::settings::EditState;
 use deno_export::{Error, Finished, Renderer, jpeg};
-use deno_raw::{Bayer, Image, Metadata, RawPhoto, Turn};
+use deno_raw::{Bayer, Image, Metadata, Noise, RawPhoto, Sensor, Turn};
 use exif::{In, Tag};
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -110,13 +110,137 @@ fn portraits_come_out_upright() {
 }
 
 #[test]
-fn a_photo_that_cannot_be_denoised_fails_rather_than_exporting_noisy() {
+fn a_photo_read_without_its_sensor_values_is_not_exported_noisy() {
     let edits = EditState {
         denoise_enabled: true,
         ..Default::default()
     };
     let result = RENDERER.render(&tiny(Turn::None), &edits);
     assert!(matches!(result, Err(Error::NeedsDenoise)));
+}
+
+/// A made up photo as `deno_raw::read_for_denoise` gives it: smooth shapes in DN, and the
+/// same with noise as an R8 at ISO 6400 has. Not a photo.
+fn synthetic(noisy: bool) -> RawPhoto {
+    let (width, height) = (96, 80); // per channel
+    let noise = Noise {
+        a: [11.7, 11.3, 11.2, 13.6],
+        b: [151.0, 137.0, 142.0, 196.0],
+        measured: false,
+    };
+    let mut seed = 12345_u64;
+    let mut uniform = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((seed >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    let packed: Vec<f32> = (0..4 * width * height)
+        .map(|n| {
+            let (channel, x, y) = (n / (width * height), n % width, n / width % height);
+            let (x, y) = (x as f64, y as f64);
+            let level = [0.6, 1.0, 1.0, 0.7][channel];
+            let disc = if (x - 50.0).hypot(y - 40.0) < 22.0 {
+                1500.0
+            } else {
+                0.0
+            };
+            let clean = level * (400.0 + 25.0 * x + disc);
+            let deviation =
+                (f64::from(noise.a[channel]) * clean + f64::from(noise.b[channel])).sqrt();
+            // Box and Muller: one normal number from two uniform ones.
+            let normal = (-2.0 * uniform().ln()).sqrt() * (std::f64::consts::TAU * uniform()).cos();
+            (clean + if noisy { deviation * normal } else { 0.0 }) as f32
+        })
+        .collect();
+    let balance = [2.0, 1.0, 1.0, 1.6];
+    let sensor = Sensor {
+        width,
+        height,
+        gains: balance.map(|gain| gain / 16000.0),
+        balance,
+        packed,
+        noise,
+    };
+    RawPhoto {
+        metadata: metadata(),
+        turn: Turn::None,
+        bayer: sensor.to_bayer(&sensor.packed),
+        to_prophoto: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        sensor: Some(sensor),
+    }
+}
+
+/// Mean difference in levels of 255.
+fn apart(one: &Finished, other: &Finished) -> f64 {
+    let pairs = one.rgb.iter().zip(&other.rgb);
+    let count = pairs.len() as f64;
+    pairs.map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / count
+}
+
+#[test]
+fn a_noisy_photo_exports_denoised_by_the_amount_asked() {
+    let photo = synthetic(true);
+    let render = |amount: Option<f64>| {
+        let edits = EditState {
+            denoise_enabled: amount.is_some(),
+            denoise_amount: amount.unwrap_or(0.75),
+            ..Default::default()
+        };
+        RENDERER.render(&photo, &edits).unwrap()
+    };
+    let clean = RENDERER
+        .render(&synthetic(false), &EditState::default())
+        .unwrap();
+    let noisy = render(None);
+    assert_eq!((noisy.width, noisy.height), (192, 160));
+    // None of it: what export made without denoise, to the bit.
+    assert_eq!(render(Some(0.0)).rgb, noisy.rgb);
+    let full = render(Some(1.0));
+    let some = render(Some(0.5));
+    let (before, after) = (apart(&noisy, &clean), apart(&full, &clean));
+    println!(
+        "from the clean photo: noisy {before:.2}, half {:.2}, denoised {after:.2}",
+        apart(&some, &clean)
+    );
+    assert!(
+        after < before * 0.7,
+        "denoised {after} against noisy {before}"
+    );
+    assert!(apart(&some, &clean) < before && apart(&some, &clean) > after);
+}
+
+#[test]
+fn a_denoised_photo_is_kept_and_used_again() {
+    let folder = tempfile::tempdir().unwrap();
+    let kept = folder.path().join("denoise").join("photo.denoised");
+    let photo = synthetic(true);
+    let sensor = photo.sensor.as_ref().unwrap();
+    let first = RENDERER.denoised(sensor, Some(&kept)).unwrap();
+    assert!(kept.exists());
+    // Other values but the same noise: only the kept file can give the first result back.
+    let mut changed = sensor.clone();
+    changed.packed.iter_mut().for_each(|value| *value += 100.0);
+    let again = RENDERER.denoised(&changed, Some(&kept)).unwrap();
+    for (first, again) in first.iter().zip(&again) {
+        assert!((first - again).abs() <= first.abs() / 1024.0 + 1e-3);
+    }
+    // Other noise: made again.
+    changed.noise.b[0] += 1.0;
+    let fresh = RENDERER.denoised(&changed, Some(&kept)).unwrap();
+    assert!(
+        fresh
+            .iter()
+            .zip(&first)
+            .any(|(fresh, first)| (fresh - first).abs() > 50.0)
+    );
+
+    let edits = EditState {
+        denoise_enabled: true,
+        ..Default::default()
+    };
+    let from_kept = RENDERER.render_kept(&photo, &edits, Some(&kept)).unwrap();
+    assert_eq!(from_kept.width, 192);
 }
 
 /// Mean difference at 1500 pixels, in levels of 255.
