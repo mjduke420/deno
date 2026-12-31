@@ -20,6 +20,7 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::time::SystemTime;
 
 use deno_raw::Sensor;
 use half::f16;
@@ -27,6 +28,9 @@ use half::f16;
 const MAGIC: &[u8; 8] = b"DENOISED";
 const VERSION: u32 = 1;
 const HEADER: usize = 8 + 4 + 4 + 4 + 32 + 3 * 16;
+
+/// How much the folder may hold, about 400 photos of 24 megapixels.
+const LIMIT: u64 = 20_000_000_000;
 
 /// What a denoised result depends on besides the photo's file, which names the cache file.
 pub struct Made<'a> {
@@ -60,6 +64,8 @@ pub fn read(file: &Path, made: &Made) -> Option<Vec<f32>> {
     if header != made.header() || values.len() != made.sensor.packed.len() * 2 {
         return None;
     }
+    // So that the photos used last are kept longest. Without it the file only goes sooner.
+    let _ = std::fs::File::open(file).and_then(|file| file.set_modified(SystemTime::now()));
     Some(
         values
             .as_chunks::<2>()
@@ -85,7 +91,37 @@ pub fn write(file: &Path, made: &Made, values: &[f32]) -> std::io::Result<()> {
     let mut out = std::fs::File::create(&part)?;
     out.write_all(&bytes)?;
     out.sync_all()?;
-    std::fs::rename(&part, file)
+    std::fs::rename(&part, file)?;
+    if let Some(folder) = file.parent() {
+        prune(folder, file, LIMIT);
+    }
+    Ok(())
+}
+
+/// Removes the results used longest ago until those left fit in `limit` bytes. Never `keep`, and
+/// nothing that isn't a denoised result. What can't be removed is left for the next time.
+fn prune(folder: &Path, keep: &Path, limit: u64) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    let mut results: Vec<_> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension() == keep.extension())
+        .filter_map(|entry| {
+            let about = entry.metadata().ok().filter(|about| about.is_file())?;
+            Some((about.modified().ok()?, about.len(), entry.path()))
+        })
+        .collect();
+    results.sort();
+    let mut total: u64 = results.iter().map(|(_, size, _)| size).sum();
+    for (_, size, path) in results {
+        if total <= limit {
+            return;
+        }
+        if path != keep && std::fs::remove_file(&path).is_ok() {
+            total -= size;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -128,6 +164,51 @@ mod tests {
             );
         }
         assert!(!file.with_extension("part").exists());
+    }
+
+    #[test]
+    fn the_results_used_longest_ago_make_room() {
+        use std::time::Duration;
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        let old = |name: &str, hours: u64| {
+            std::fs::write(path(name), [0; 100]).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(hours * 3600);
+            let file = std::fs::File::open(path(name)).unwrap();
+            file.set_modified(when).unwrap();
+        };
+        old("new.denoised", 9);
+        old("oldest.denoised", 8);
+        old("older.denoised", 7);
+        old("recent.denoised", 1);
+        old("not-ours.png", 99);
+        prune(folder.path(), &path("new.denoised"), 200);
+        for (name, stays) in [
+            ("new.denoised", true),
+            ("oldest.denoised", false),
+            ("older.denoised", false),
+            ("recent.denoised", true),
+            ("not-ours.png", true),
+        ] {
+            assert_eq!(path(name).exists(), stays, "{name}");
+        }
+    }
+
+    #[test]
+    fn using_a_result_counts() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("a.denoised");
+        let sensor = sensor();
+        let made = Made {
+            sensor: &sensor,
+            weights: [7; 32],
+        };
+        write(&file, &made, &[1.0; 24]).unwrap();
+        let long_ago = SystemTime::UNIX_EPOCH;
+        let handle = std::fs::File::open(&file).unwrap();
+        handle.set_modified(long_ago).unwrap();
+        read(&file, &made).unwrap();
+        assert!(std::fs::metadata(&file).unwrap().modified().unwrap() > long_ago);
     }
 
     #[test]

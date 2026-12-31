@@ -207,8 +207,9 @@ mod tests {
     #[ignore = "needs Mat's photos and a graphics card"]
     fn a_photo_is_denoised_kept_and_blended() {
         use std::time::{Duration, Instant};
-        let photo = std::env::var_os("DENO_PHOTO").expect("DENO_PHOTO: a CR3 file");
-        let photo = PathBuf::from(photo);
+        let photo = std::env::home_dir()
+            .unwrap()
+            .join("RAW/2026 August/2026_08_07/IMG_8104.CR3");
         let scratch = tempfile::tempdir().unwrap();
         let gpu = Arc::new(Gpu::new().unwrap());
         let tools = Tools {

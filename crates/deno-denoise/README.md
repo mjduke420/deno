@@ -198,7 +198,7 @@ error rather than a noisy file.
 photo deletes it too. Blending comes after, so changing the amount does not run the network
 again. The format is in `crates/deno-export/src/cache.rs`: a 100 byte header (`DENOISED`,
 version, size, SHA-256 of the weights file, the noise and white balance) and then the values as
-f16, 48 MB for a 24 megapixel photo. A file whose header does not match is made again, so new
+f16, 48 MB for a 24 megapixel photo. The folder is kept under 20 GB: the results used longest ago go first. A file whose header does not match is made again, so new
 weights replace old results.
 
 ### From the command line
@@ -211,10 +211,6 @@ For the lab, `deno-cli denoised-bayer photo.CR3 out.npy` (not in the usage) writ
 strength result as a NumPy file, float32 shaped (4, height, width): R, G1, G2, B in DN, black
 taken away, unclipped, the same layout as the lab's packed arrays. It prints the `a`, `b` and
 white balance it used.
-
-```python
-clean = np.load("out.npy")
-```
 
 ### Speed
 
