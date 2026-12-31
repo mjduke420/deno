@@ -4,8 +4,7 @@ Takes the noise out of a RAW photo before it is demosaiced, on the graphics card
 the lab's BGP network ("bounded gain pyramid") to WGSL compute shaders, and of its variant BGPP
 ("bounded gain pyramid with a pilot").
 
-It is not used by the app or by export yet. It gets wired in once the model is shown to beat the
-other ways of denoising.
+Export uses it for photos with denoise on (see "How it plugs in" below). The app does not yet.
 
 ## What it does
 
@@ -102,59 +101,74 @@ cargo test --release -p deno-denoise -- --ignored --nocapture
 If the weights change, the reference files in `tests/data` have to be written again from the
 new weights file.
 
-## How it is to plug in
+## How it plugs in
 
-### Sensor values: what decoding has to change
+### Reading
 
-`deno_raw::read` (`crates/deno-raw/src/decode.rs`) gives a `Bayer` whose values are white
-balanced, scaled to 0..1 and clipped at 0 and 1, all in one step:
+`deno_raw::read_for_denoise` reads a photo as `deno_raw::read` does, and also keeps its `Sensor`
+(`crates/deno-raw/src/sensor.rs`):
 
-```rust
-*out = ((value - black[(y % 2) * 2 + x % 2]) * gain).clamp(0.0, 1.0);
+- `packed`: the photo's part of the sensor in packed Bayer, R, G1, G2, B, in DN with the black
+  level taken away (LibRaw's levels, as decoding uses them), not white balanced, not clipped.
+- `gains` per channel: what decoding multiplies by (white balance and the scale to 0..1) before
+  it clips to 0..1. `Sensor::to_bayer` does that, so `to_bayer(&packed)` is exactly the `Bayer`
+  that `read` gives.
+- `balance`: the white balance with green 1, `[r, 1, 1, b]`, for the network.
+- `noise`: `a` and `b`.
+
+Only photos with red at the top left of the frame can be denoised (the R8 has it); for others,
+and for files that do not say their ISO, `read_for_denoise` is an error. `read` is as it was and
+keeps nothing more.
+
+### The noise
+
+- `a` comes from the ISO: the R8's table from the lab's `noise_model.json` (`interp_table`, the
+  normal read noise mode) is in `crates/deno-raw/src/noise.rs`, followed in log a over log ISO and
+  beyond its ends along the line through the last two rows, as `noise_synth.py` does. Other
+  cameras get the R8's table too, for want of their own.
+- `b` is measured from each file where the camera's masked margin is known
+  (`margin` in `crates/deno-raw/src/cameras.rs`; the R8's is rows 96..4119, columns 4..149 of the
+  whole sensor): the plain variance of each position in the 2x2 square about its own mean, as in
+  the lab's "Per-file b". Elsewhere it is the table's `b`, and `noise.measured` says so.
+
+### Export
+
+`Renderer::render` in deno-export, for a photo with `denoise_enabled`:
+
+1. denoises `packed` at full strength (the network is put on the card the first time),
+2. blends: `noisy * (1 - amount) + denoised * amount`, with `denoise_amount`, on the packed DN
+   values,
+3. scales and clips as decoding does, and goes on as for any photo.
+
+Amount 0 gives the same file as denoise off. A photo read with plain `read` and denoise on is an
+error rather than a noisy file.
+
+`Renderer::render_kept` also keeps the full strength result on disk, in
+`deno_core::denoised::path_for(library, photo)`: the library's `denoise` folder, named
+`<key>.denoised` with the key thumbnails use (path, time and size of the photo), so deleting a
+photo deletes it too. Blending comes after, so changing the amount does not run the network
+again. The format is in `crates/deno-export/src/cache.rs`: a 100 byte header (`DENOISED`,
+version, size, SHA-256 of the weights file, the noise and white balance) and then the values as
+f16, 48 MB for a 24 megapixel photo. A file whose header does not match is made again, so new
+weights replace old results.
+
+### From the command line
+
+```bash
+deno-cli export photo.CR3 out.jpg --denoise 0.75 [--library ~/deno]
 ```
 
-The network needs the values before that step. Everything it needs is already at hand there:
+For the lab, `deno-cli denoised-bayer photo.CR3 out.npy` (not in the usage) writes the full
+strength result as a NumPy file, float32 shaped (4, height, width): R, G1, G2, B in DN, black
+taken away, unclipped, the same layout as the lab's packed arrays. It prints the `a`, `b` and
+white balance it used.
 
-- `raw.data.as_f32()` is the whole sensor as rawler read it, in DN.
-- `raw.blacklevel.as_bayer_array()` is the black level per position in the 2x2 square.
-- `frame` is the part of the sensor that makes the photo.
+```python
+clean = np.load("out.npy")
+```
 
-So the change is to split that loop in two:
+### Speed
 
-1. Make the packed values: `value - black[...]` for each pixel of `frame`, no gain and no clamp,
-   put into the four channels by position in the 2x2 square.
-2. Denoise them.
-3. Then scale by `gain` and clamp to 0..1 as now, and fill `Bayer::values` from that.
-
-Notes for that change:
-
-- The network expects R at (0,0) and B at (1,1). For the R8 the frame starts on even rows and
-  columns, so this holds. For a sensor with another phase, move the frame by a pixel or reorder
-  the channels.
-- The white balance for the network is `raw.wb_coeffs` divided by its green, `[r, 1, 1, b]`. This
-  is not the same as `gains` in `decode`, which also holds the scale to 0..1.
-- The highlight clip (white level, and `brightest`) stays after denoising, as now.
-- Denoising needs the card, so `read` needs a `&Gpu` and a `Denoiser`, or the steps above move out
-  of `read` into the caller that already has the card (export and the app).
-
-### The noise: a and b
-
-- `a` (shot noise, DN per electron) comes from the ISO. The lab's table is
-  `lab/data/noise_model.json` (`per_iso` and `interp_table`, interpolated in log a over log ISO).
-  It is for the Canon EOS R8. It is small enough to copy into deno as a table.
-- `b` (read noise) should be measured from each file, because the R8 has more than one read noise
-  mode and they come and go between shots. The method is in `lab/data/noise_report.md` ("Per-file
-  b"): take the masked optical black margin at the left of the sensor, rows 96..4119 and columns
-  4..149 of the whole sensor, split it by position in the 2x2 square, and take the plain variance
-  of each part about its own mean. Do not take out rows.
-
-### Can rawler give the masked margin?
-
-Yes, the values are there: for the R8, `raw.data` is the whole sensor, 6188 x 4120, including the
-masked margins (the light part starts at column 154, row 96). So `b` can be measured straight from
-`raw.data` with the rows and columns above, after the same black level.
-
-rawler does not say where the margins are, though. `RawImage::blackareas` exists but is empty for
-CR3 files: rawler reads the margins from the file and then leaves them out on purpose, as they are
-sometimes wrong (see `decoders/cr3.rs`). So the margin has to be given per camera, like `active` in
-`crates/deno-raw/src/cameras.rs`, which already knows the R8.
+A 24 megapixel R8 photo at ISO 800, on an RTX 3090 while a training job used the card: read
+0.26 s, render 0.41 s without denoise, 1.6 to 1.8 s with it, and 0.5 s when the denoised result
+is already kept. The JPEG takes 0.45 s more.
